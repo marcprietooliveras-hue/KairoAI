@@ -94,6 +94,27 @@ function show(kind, text, href) {
 }
 
 /* ---------- Voz ---------- */
+// Elige la voz española más natural que tenga el dispositivo.
+function bestVoice(voices) {
+  const score = (v) => {
+    const id = `${v.name} ${v.voiceURI}`;
+    return (/^es[-_]ES/i.test(v.lang) ? 4 : 0)
+      + (/premium|natural|neural|online/i.test(id) ? 6 : 0)
+      + (/enhanced|mejorada|siri|google/i.test(id) ? 4 : 0)
+      + (/m[oó]nica|jorge|marisol|elvira|[aá]lvaro|paulina/i.test(id) ? 2 : 0)
+      // Voces de broma o muy robóticas de Apple.
+      - (/eddy|flo\b|grandma|grandpa|abuel|reed|rocko|sandy|shelley|eloquence|compact/i.test(id) ? 5 : 0);
+  };
+  return voices.filter((v) => /^es/i.test(v.lang)).sort((a, b) => score(b) - score(a))[0] ?? null;
+}
+
+// Quita lo que suena mal leído: emojis, símbolos y direcciones web.
+const spoken = (text) => text
+  .replace(/https?:\/\/\S+/g, 'el enlace')
+  .replace(/[\p{Extended_Pictographic}\u{1F3FB}-\u{1F3FF}\u{1F1E6}-\u{1F1FF}\u200D\uFE0F]/gu, '')
+  .replace(/^\s*[-•#>]+\s*/gm, '')
+  .replace(/[*_`~#]/g, '');
+
 // Lee en voz alta frase a frase, mientras la respuesta se está escribiendo.
 let speaker = null;
 function startSpeaker() {
@@ -105,12 +126,12 @@ function startSpeaker() {
   const alive = []; // Chrome puede perder el evento "end" sin una referencia
   const finished = new Promise((r) => { finish = r; });
   const check = () => { if (ended && left <= 0) finish(); };
-  const say = (text) => {
+  const say = (raw) => {
+    const text = spoken(raw);
     if (!voiceOn || !window.speechSynthesis || !/[\p{L}\p{N}]/u.test(text)) return;
     const u = new SpeechSynthesisUtterance(text);
     u.lang = 'es-ES';
-    const voices = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('es'));
-    u.voice = voices.find((v) => /jorge|álvaro|alvaro|pablo|diego/i.test(v.name)) || voices[0] || null;
+    u.voice = bestVoice(speechSynthesis.getVoices());
     u.onend = u.onerror = () => { left--; check(); };
     alive.push(u);
     left++;
@@ -747,7 +768,7 @@ function paintChat() {
   $('log').replaceChildren();
   const list = chats[currentId]?.messages ?? [];
   list.forEach(paintMessage);
-  if (!list.length) show('bot', 'A su servicio. ¿En qué puedo ayudarle hoy?');
+  if (!list.length) show('bot', '¡Hola! ¿Qué tal? Cuéntame, ¿en qué te ayudo?');
   const job = jobs.get(currentId);
   if (job) job.shown = job.pictures.map(showImage);
   if (job?.text) setLive(currentId, job, job.text);
