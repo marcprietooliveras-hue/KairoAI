@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#071018">
+<title>KairoAI</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='none' stroke='%2359d6ff' stroke-width='4'/><circle cx='16' cy='16' r='4' fill='%2359d6ff'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-state="idle">
+<header>
+  <h1>KairoAI</h1>
+  <nav>
+    <button id="voice" type="button" aria-pressed="true">Voz</button>
+    <button id="memory" type="button">Memoria</button>
+    <button id="reset" type="button">Nuevo chat</button>
+  </nav>
+</header>
+<main>
+  <section class="core">
+    <button id="orb" type="button" aria-label="Hablar con KairoAI"><i></i><i></i><i></i><b></b></button>
+    <p id="status" role="status">Toca el círculo para hablar</p>
+  </section>
+  <section id="log" aria-live="polite" aria-label="Conversación"></section>
+</main>
+<form id="form">
+  <textarea id="input" rows="1" maxlength="6000" placeholder="Escribe a KairoAI…" aria-label="Mensaje"></textarea>
+  <button id="send">Enviar</button>
+</form>
+<dialog id="memoryBox">
+  <h2>Lo que recuerdo de ti</h2>
+  <p>Se guarda solo en este navegador y se envía a la IA con cada mensaje.</p>
+  <ul id="memoryList"></ul>
+  <form method="dialog"><button>Cerrar</button></form>
+</dialog>
+<script type="module" src="app.js"></script>
+</body>
+</html>

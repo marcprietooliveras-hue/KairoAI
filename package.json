@@ -1,0 +1,8 @@
+{
+  "name": "kairoai",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "local": "node --env-file=.env dev/local.mjs" },
+  "engines": { "node": ">=20.6" }
+}
