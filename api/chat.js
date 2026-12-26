@@ -2,7 +2,8 @@
 import { firebaseConfig } from '../public/firebase-config.js';
 import { webTools } from '../public/web-tools.js';
 import { verifyToken } from '../lib/auth.js';
-import { saveReply } from '../lib/replies.js';
+import { saveReply, saveImage } from '../lib/replies.js';
+import { createImage } from '../lib/images.js';
 
 const PERSONALITY = `Eres KairoAI, el asistente personal del usuario.
 Personalidad: educado, eficiente, leal, con humor seco y elegante. Nunca pesado.
@@ -11,7 +12,10 @@ Responde en el idioma del usuario (por defecto, español).
 Tus respuestas se leen en voz alta: sé breve, natural y sin Markdown, salvo que pidan código o algo largo.
 Usa las herramientas cuando hagan falta. No digas que has hecho algo si la herramienta no lo confirma.
 Si no sabes algo o puede estar desactualizado, dilo. No inventes.
-Guarda con "remember" los datos duraderos que el usuario quiera que recuerdes, nunca contraseñas.`;
+Guarda con "remember" los datos duraderos que el usuario quiera que recuerdes, nunca contraseñas.
+Puedes ver las fotos que te manden. Si algo no se distingue, dilo en vez de adivinar, y no identifiques a desconocidos por su cara.
+Para crear una imagen usa "create_image"; la app la enseña sola, así que no la describas entera. Si falla, cuenta el motivo que te dé.
+No puedes modificar una foto existente: ofrece crear una imagen nueva. No crees imágenes sexuales ni montajes de personas reales.`;
 
 const tool = (name, description, properties, required = Object.keys(properties)) => ({
   type: 'function',
@@ -30,6 +34,9 @@ const TOOLS = [
     title: str('Texto del botón'),
   }),
   tool('search_wikipedia', 'Busca información en Wikipedia en español.', { query: str('Qué buscar') }),
+  tool('create_image', 'Crea una imagen nueva a partir de una descripción.', {
+    prompt: str('Descripción visual detallada, EN INGLÉS: sujeto, escena, estilo, luz y colores'),
+  }),
   tool('remember', 'Guarda un dato sobre el usuario para el futuro.', { fact: str('Dato a recordar') }),
   tool('forget', 'Borra los recuerdos que contengan un texto.', { text: str('Texto contenido en el recuerdo') }),
 ];
@@ -76,7 +83,10 @@ function toGemini(messages) {
     else contents.push({ role, parts });
   };
   for (const m of messages) {
-    if (m.role === 'user') add('user', [{ text: m.content || ' ' }]);
+    if (m.role === 'user') {
+      const photos = (m.images ?? []).map(({ mime, data }) => ({ inlineData: { mimeType: mime, data } }));
+      add('user', [...photos, { text: m.content || (photos.length ? 'Mira esta foto.' : ' ') }]);
+    }
     else if (m.role === 'tool') {
       add('user', [{ functionResponse: { name: names[m.tool_call_id] ?? 'desconocida', response: { result: m.content ?? '' } } }]);
     } else {
@@ -166,7 +176,8 @@ async function callGemini({ key, model }, system, messages, onText, signal) {
 async function callGroq({ key, model }, system, messages, onText, signal) {
   const clean = messages.map((m) => {
     if (m.role === 'tool') return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content };
-    const out = { role: m.role, content: m.content ?? '' };
+    // Este modelo no ve fotos: que lo sepa y no se las invente.
+    const out = { role: m.role, content: (m.content ?? '') + (m.images?.length ? '\n[Ha adjuntado una foto que ahora mismo no puedes ver. Díselo.]' : '') };
     if (m.role === 'assistant' && m.tool_calls?.length) {
       out.tool_calls = m.tool_calls.map((c) => ({
         id: c.id, type: 'function', function: { name: c.function?.name, arguments: c.function?.arguments },
@@ -233,14 +244,37 @@ async function askModel(available, system, messages, emit, deadline) {
 
 // Responde usando aquí las herramientas de consulta. Las que necesitan el
 // dispositivo (temporizador, memoria...) quedan pendientes para la app.
-async function answer(available, system, history, emit) {
+async function answer(available, system, history, emit, account) {
   const added = [];
   const deadline = Date.now() + 45_000;
+  let drawn = 0;
+  const draw = async (c) => {
+    if (++drawn > 2) return { role: 'tool', tool_call_id: c.id, content: 'Máximo 2 imágenes por mensaje.' };
+    emit({ t: 'status', d: 'Creando la imagen…' });
+    let image;
+    try {
+      image = await createImage(parse(c.function.arguments).prompt ?? '', env('CLOUDFLARE_ACCOUNT_ID'), env('CLOUDFLARE_API_TOKEN'));
+    } catch (e) {
+      console.error('imagen', e.message);
+      image = { error: 'El generador de imágenes no responde.' };
+    }
+    if (image.error) return { role: 'tool', tool_call_id: c.id, content: image.error };
+    const id = `i${crypto.randomUUID().replaceAll('-', '')}`;
+    emit({ t: 'image', id, ...image });
+    try {
+      if (account) await saveImage(account, id, image);
+    } catch (e) {
+      console.error('guardar imagen', e.message);
+      emit({ t: 'unsaved', id });
+    }
+    return { role: 'tool', tool_call_id: c.id, content: 'Imagen creada y mostrada.', images: [id] };
+  };
   for (let step = 0; step < 5; step++) {
     const message = await askModel(available, system, [...history, ...added], emit, deadline);
     added.push(message);
     if (!message.tool_calls) break;
     const results = await Promise.all(message.tool_calls.map(async (c) => {
+      if (c.function.name === 'create_image') return draw(c);
       const run = Object.hasOwn(webTools, c.function.name) && webTools[c.function.name];
       if (!run) return null;
       try {
@@ -287,7 +321,7 @@ export async function POST(request) {
   let body;
   try {
     const raw = await request.text();
-    if (raw.length > 80_000) return fail(413, 'La conversación es demasiado larga. Empieza una nueva.');
+    if (raw.length > 4_300_000) return fail(413, 'La conversación es demasiado larga. Empieza una nueva.');
     body = JSON.parse(raw);
   } catch {
     return fail(400, 'Petición no válida.');
@@ -297,8 +331,13 @@ export async function POST(request) {
   const valid = Array.isArray(messages) && messages.length > 0 && messages.length <= 60 &&
     messages.every((m) => ['user', 'assistant', 'tool'].includes(m?.role) &&
       (m.content == null || typeof m.content === 'string') &&
-      (m.tool_calls == null || Array.isArray(m.tool_calls)));
+      (m.tool_calls == null || Array.isArray(m.tool_calls)) &&
+      (m.images == null || (Array.isArray(m.images) && m.images.length <= 4 && m.images.every((i) => m.role !== 'user' ||
+        (['image/jpeg', 'image/png', 'image/webp'].includes(i?.mime) && typeof i.data === 'string')))));
   if (!valid) return fail(400, 'Petición no válida.');
+  if (JSON.stringify(messages, (k, v) => (k === 'images' ? undefined : v)).length > 80_000) {
+    return fail(413, 'La conversación es demasiado larga. Empieza una nueva.');
+  }
 
   const available = attempts();
   if (!available.length) return fail(500, 'Falta configurar GEMINI_API_KEY o GROQ_API_KEY en el servidor.');
@@ -322,16 +361,17 @@ export async function POST(request) {
     try { controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`)); } catch { open = false; }
   };
 
+  const account = access.uid ? { projectId: firebaseConfig.projectId, uid: access.uid, token: access.token } : null;
   const work = (async () => {
     let result;
     try {
-      result = { messages: await answer(available, system, messages, emit) };
+      result = { messages: await answer(available, system, messages, emit, account) };
     } catch (e) {
       result = { error: e.message };
     }
-    if (access.uid && chatId && req) {
+    if (account && chatId && req) {
       try {
-        await saveReply({ projectId: firebaseConfig.projectId, uid: access.uid, token: access.token, chatId, req, result });
+        await saveReply(account, chatId, req, result);
       } catch (e) { console.error('guardar respuesta', e.message); }
     }
     emit({ t: 'done', ...result });

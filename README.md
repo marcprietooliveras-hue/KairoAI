@@ -22,6 +22,10 @@ Asistente con voz, chat, memoria, tiempo, temporizadores, enlaces y Wikipedia.
 4. Copia el `firebaseConfig` de tu app web en `public/firebase-config.js`.
 5. En Vercel añade `ALLOWED_EMAILS` con tu correo y haz Redeploy. `ACCESS_CODE` deja de usarse.
 
+## Crear imágenes (opcional)
+
+En https://dash.cloudflare.com abre Workers AI > REST API, crea un token de Workers AI y copia el Account ID. Añade en Vercel `CLOUDFLARE_ACCOUNT_ID` y `CLOUDFLARE_API_TOKEN` y haz Redeploy. Entender fotos no necesita nada extra.
+
 ## Probarlo en tu PC
 
 Con Node 20.6 o superior: copia `.env.example` como `.env`, pon tu clave, ejecuta `npm run local` y abre http://localhost:3000

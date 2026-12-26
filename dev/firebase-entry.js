@@ -4,7 +4,7 @@ import {
   initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserPopupRedirectResolver,
   GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut,
 } from 'firebase/auth';
-import { getFirestore, doc, getDoc, setDoc, deleteField } from 'firebase/firestore/lite';
+import { getFirestore, doc, getDoc, setDoc, deleteDoc, deleteField } from 'firebase/firestore/lite';
 
 export function connect(config, onUser) {
   const app = initializeApp(config);
@@ -14,6 +14,7 @@ export function connect(config, onUser) {
   });
   auth.languageCode = 'es';
   const ref = () => doc(getFirestore(app), 'users', auth.currentUser.uid);
+  const image = (id) => doc(getFirestore(app), 'users', auth.currentUser.uid, 'images', id);
   onAuthStateChanged(auth, onUser);
   return {
     login() {
@@ -24,6 +25,9 @@ export function connect(config, onUser) {
     logout: () => signOut(auth),
     token: () => auth.currentUser.getIdToken(),
     async load() { return (await getDoc(ref())).data(); },
+    async loadImage(id) { return (await getDoc(image(id))).data(); },
+    saveImage: (id, data) => setDoc(image(id), data),
+    deleteImage: (id) => deleteDoc(image(id)),
     // Escribe solo lo que ha cambiado; un chat a null se borra.
     save({ chats, ...rest }) {
       const entries = Object.entries(chats).map(([id, c]) => [id, c ?? deleteField()]);

@@ -1,5 +1,6 @@
 import { firebaseConfig } from './firebase-config.js';
 import { webTools } from './web-tools.js';
+import { putImage, getImage, dropImage, clearImages, toURL, shrink } from './images.js';
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -15,7 +16,7 @@ let currentId = store.get('kairoai.current', null);
 let dirty = store.get('kairoai.dirty', {});
 const MEMORY = '$memory';
 const newId = () => `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-const titleOf = (list) => (list.find((m) => m.role === 'user')?.content ?? 'Chat').replace(/\s+/g, ' ').trim().slice(0, 60);
+const titleOf = (list) => (list.find((m) => m.role === 'user')?.content || 'Foto').replace(/\s+/g, ' ').trim().slice(0, 60);
 
 // Versión anterior: había un único chat.
 const legacy = store.get('kairoai.chat', []);
@@ -295,6 +296,68 @@ function compact(list) {
   });
 }
 
+// Añade a los mensajes las fotos más recientes (las antiguas ya no se mandan).
+async function withPhotos(list) {
+  const recent = list.flatMap((m) => (m.role === 'user' ? m.images ?? [] : [])).slice(-4);
+  return Promise.all(list.map(async ({ images, ...m }) => {
+    if (m.role !== 'user' || !images) return m;
+    const found = [];
+    for (const id of images) {
+      const image = recent.includes(id) && await getImage(id, signedIn && cloud).catch(() => null);
+      if (image) found.push({ mime: image.mime, data: image.data });
+    }
+    const missing = images.length - found.length;
+    return { ...m, content: m.content + (missing ? `\n[${missing} foto(s) anterior(es) que ya no ves]` : ''), ...(found.length ? { images: found } : {}) };
+  }));
+}
+
+// Sube a la cuenta las imágenes que falten.
+let unsynced = store.get('kairoai.images', []);
+let warned = false;
+async function syncImages() {
+  if (!signedIn) return;
+  for (const id of [...unsynced]) {
+    try {
+      const image = await getImage(id);
+      if (image) await cloud.saveImage(id, image);
+      unsynced = unsynced.filter((x) => x !== id);
+      store.set('kairoai.images', unsynced);
+    } catch (e) {
+      console.error(e);
+      if (!warned && e.code === 'permission-denied') {
+        warned = true;
+        show('error', 'Las imágenes se quedan solo en este dispositivo: falta actualizar las reglas de Firestore.');
+      }
+      return;
+    }
+  }
+}
+function needsSync(...ids) {
+  unsynced.push(...ids);
+  store.set('kairoai.images', unsynced);
+  syncImages();
+}
+
+function showImage(id) {
+  const el = document.createElement('button');
+  el.type = 'button';
+  el.className = 'msg picture';
+  el.setAttribute('aria-label', 'Ampliar imagen');
+  $('log').append(el);
+  getImage(id, signedIn && cloud).catch(() => null).then((image) => {
+    if (!image) { el.textContent = 'Imagen no disponible en este dispositivo'; el.disabled = true; return; }
+    const img = new Image();
+    const log = $('log');
+    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+    img.alt = 'Imagen del chat';
+    img.onload = () => { if (atEnd) log.scrollTop = log.scrollHeight; };
+    img.src = toURL(image);
+    el.append(img);
+    el.onclick = () => { $('bigImage').src = img.src; $('imageBox').showModal(); };
+  });
+  return el;
+}
+
 const networkError = () => Object.assign(new Error('Sin conexión. Revisa tu internet.'), { network: true });
 
 // Pide una respuesta y la va mostrando según llega.
@@ -302,13 +365,14 @@ async function stream(id, job, req, retry = true) {
   const access = cloud
     ? { authorization: `Bearer ${await cloud.token()}` }
     : { 'x-access-code': encodeURIComponent(store.get('kairoai.code', '')) };
+  const messages = await withPhotos(trim(chats[id].messages));
   let r;
   try {
     r = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...access },
       body: JSON.stringify({
-        chatId: id, req, memory, messages: trim(chats[id].messages),
+        chatId: id, req, memory, messages,
         now: new Date().toLocaleString('es-ES', { dateStyle: 'full', timeStyle: 'short' }),
       }),
       signal: job.abort.signal,
@@ -335,6 +399,14 @@ async function stream(id, job, req, retry = true) {
     for (const line of lines) {
       const event = JSON.parse(line);
       if (event.t === 'done') return event;
+      if (event.t === 'status') { if (id === currentId) setState('thinking', event.d); continue; }
+      if (event.t === 'unsaved') { needsSync(event.id); continue; }
+      if (event.t === 'image') {
+        await putImage(event.id, { mime: event.mime, data: event.data });
+        job.pictures.push(event.id);
+        if (id === currentId) job.shown.push(showImage(event.id));
+        continue;
+      }
       setLive(id, job, event.t === 'reset' ? '' : job.text + event.d);
     }
   }
@@ -359,9 +431,17 @@ function setLive(id, job, text) {
   job.voice?.feed(text);
 }
 
+// Quita lo provisional: ahora se pinta el mensaje definitivo.
+function clearLive(job) {
+  job.el?.remove();
+  job.shown.forEach((el) => el.remove());
+  Object.assign(job, { el: null, text: '', pictures: [], shown: [] });
+}
+
 // La conexión se cortó (por ejemplo, al salir de la app): recoge lo que el
 // servidor haya dejado en la cuenta.
 async function recover(id, job, { req, at }) {
+  clearLive(job);
   setLive(id, job, '');
   while (jobs.get(id) === job) {
     try {
@@ -388,7 +468,7 @@ function add(id, ...list) {
 // Hace avanzar un chat hasta tener respuesta. Puede haber varios a la vez.
 async function run(id, aloud = true) {
   if (jobs.has(id)) return;
-  const job = { text: '', el: null, voice: null, abort: null };
+  const job = { text: '', el: null, voice: null, abort: null, pictures: [], shown: [] };
   jobs.set(id, job);
   if (id === currentId) {
     $('log').querySelector('.retry')?.remove();
@@ -427,9 +507,7 @@ async function run(id, aloud = true) {
       if (!alive()) return;
       delete chats[id].pending;
       if (result.error) throw new Error(result.error);
-      job.el?.remove();
-      job.el = null;
-      job.text = '';
+      clearLive(job);
       add(id, ...result.messages);
       persist(id);
     }
@@ -441,7 +519,7 @@ async function run(id, aloud = true) {
     error = e.message;
   }
   jobs.delete(id);
-  job.el?.remove();
+  clearLive(job);
   delete chats[id].pending;
   persist(id);
 
@@ -467,11 +545,19 @@ async function run(id, aloud = true) {
 }
 
 function ask(text) {
+  const photos = attached.splice(0);
+  paintAttached();
   if (working()) return;
   const id = currentId ??= newId();
   chats[id] ??= { title: titleOf([{ role: 'user', content: text }]), updated: Date.now(), messages: [] };
   delete chats[id].pending;
-  add(id, { role: 'user', content: text });
+  const images = photos.map((image) => {
+    const key = `i${newId()}`;
+    putImage(key, image); // disponible en memoria al momento
+    return key;
+  });
+  add(id, { role: 'user', content: text, ...(images.length ? { images } : {}) });
+  if (images.length) needsSync(...images);
   run(id);
 }
 
@@ -499,7 +585,7 @@ function offerRetry() {
 $('form').onsubmit = (e) => {
   e.preventDefault();
   const text = $('input').value.trim();
-  if (!text || working()) return;
+  if ((!text && !attached.length) || working()) return;
   handsFree = false;
   rec?.abort();
   stopSpeaker();
@@ -512,6 +598,48 @@ $('input').onkeydown = (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); }
 };
 $('input').oninput = (e) => { e.target.style.height = ''; e.target.style.height = `${e.target.scrollHeight + 2}px`; };
+
+/* Fotos adjuntas al mensaje que se está escribiendo */
+const attached = [];
+function paintAttached() {
+  $('attached').replaceChildren(...attached.map((image, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('aria-label', `Quitar foto ${i + 1}`);
+    const img = new Image();
+    img.src = toURL(image);
+    img.alt = '';
+    b.append(img, '×');
+    b.onclick = () => { attached.splice(i, 1); paintAttached(); };
+    return b;
+  }));
+}
+$('photo').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const files = [...$('file').files];
+  $('file').value = '';
+  for (const file of files) {
+    if (attached.length >= 3) { show('note', 'Máximo 3 fotos por mensaje.'); break; }
+    try { attached.push(await shrink(file)); } catch (e) {
+      console.error(e);
+      show('error', `No he podido abrir ${file.name}.`);
+    }
+    paintAttached();
+  }
+};
+$('imageBox').onclick = (e) => { if (e.target !== $('saveImage')) $('imageBox').close(); };
+$('saveImage').onclick = async () => {
+  const bytes = Uint8Array.from(atob($('bigImage').src.split(',')[1]), (c) => c.charCodeAt(0));
+  const file = new File([bytes], 'kairoai.jpg', { type: 'image/jpeg' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); } catch { /* cancelado */ }
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = $('bigImage').src;
+  a.download = file.name;
+  a.click();
+};
 
 function paintVoice() { $('voice').setAttribute('aria-pressed', voiceOn); }
 $('voice').onclick = () => {
@@ -566,6 +694,12 @@ function paintChats() {
       jobs.get(id)?.abort?.abort();
       jobs.delete(id);
       unread.delete(id);
+      for (const image of chats[id].messages.flatMap((m) => m.images ?? [])) {
+        dropImage(image);
+        unsynced = unsynced.filter((x) => x !== image);
+        if (signedIn) cloud.deleteImage(image).catch(console.error);
+      }
+      store.set('kairoai.images', unsynced);
       delete chats[id];
       persist(id);
       refresh();
@@ -580,6 +714,7 @@ function paintChats() {
 $('chats').onclick = () => { paintChats(); $('chatsBox').showModal(); };
 
 function paintMessage(m) {
+  m.images?.forEach((id) => showImage(id).classList.toggle('mine', m.role === 'user'));
   if (m.role === 'tool') return;
   if (m.content) show(m.role === 'user' ? 'user' : 'bot', m.content);
   for (const c of m.tool_calls ?? []) {
@@ -597,6 +732,7 @@ function paintChat() {
   list.forEach(paintMessage);
   if (!list.length) show('bot', 'A su servicio. ¿En qué puedo ayudarle hoy?');
   const job = jobs.get(currentId);
+  if (job) job.shown = job.pictures.map(showImage);
   if (job?.text) setLive(currentId, job, job.text);
   offerRetry();
 }
@@ -633,6 +769,7 @@ async function loadCloud() {
   if (JSON.stringify(chats[currentId]?.messages) !== before) paintChat();
   resume();
   refresh();
+  syncImages();
 }
 
 async function onUser(user) {
@@ -643,6 +780,11 @@ async function onUser(user) {
       for (const job of jobs.values()) job.abort?.abort();
       jobs.clear();
       unread.clear();
+      attached.length = 0;
+      paintAttached();
+      unsynced = [];
+      store.set('kairoai.images', unsynced);
+      clearImages();
       memory = [];
       chats = {};
       dirty = {};
@@ -693,7 +835,7 @@ $('login').onclick = async () => {
 };
 $('logout').onclick = async () => {
   await saving;
-  if (pending() && !confirm('Hay cambios sin guardar en tu cuenta y se perderán. ¿Salir igualmente?')) return;
+  if ((pending() || unsynced.length) && !confirm('Hay cambios sin guardar en tu cuenta y se perderán. ¿Salir igualmente?')) return;
   $('memoryBox').close();
   await cloud.logout();
 };
