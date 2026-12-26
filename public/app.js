@@ -1,4 +1,5 @@
 import { firebaseConfig } from './firebase-config.js';
+import { webTools } from './web-tools.js';
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -6,7 +7,8 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* sin espacio o bloqueado */ } },
 };
 
-// chats: { id: { title, updated, messages } }. "messages" es el chat abierto.
+// chats: { id: { title, updated, messages, pending? } }
+// pending: { req, at, device } mientras el servidor prepara una respuesta.
 let chats = store.get('kairoai.chats', {});
 let currentId = store.get('kairoai.current', null);
 // Cambios pendientes de subir a la cuenta: { id del chat o MEMORY: marca }
@@ -22,14 +24,16 @@ if (legacy.length) {
   chats[currentId] = { title: titleOf(legacy), updated: Date.now(), messages: legacy };
   dirty[currentId] = 1;
 }
-let messages = chats[currentId]?.messages ?? [];
+const device = store.get('kairoai.device', null) ?? newId();
+store.set('kairoai.device', device);
+const jobs = new Map();   // respuestas en marcha: id del chat -> { text, abort }
+const unread = new Set(); // chats que han terminado sin estar a la vista
+const working = () => jobs.has(currentId);
 let memory = store.get('kairoai.memory', []);
 let voiceOn = store.get('kairoai.voice', true);
-let busy = false;
 let handsFree = false; // tras hablar por el micro, vuelve a escuchar al responder
 let cloud = null;      // conexión con la cuenta de Google, si está activada
 let signedIn = false;
-let session = 0;       // cambia al empezar otro chat, para descartar respuestas viejas
 
 function saveLocal() {
   store.set('kairoai.chats', chats);
@@ -84,27 +88,78 @@ function show(kind, text, href) {
   if (href) { el.href = href; el.target = '_blank'; el.rel = 'noopener noreferrer'; }
   $('log').append(el);
   $('log').scrollTop = $('log').scrollHeight;
+  return el;
 }
 
 /* ---------- Voz ---------- */
-let currentUtterance; // referencia viva: Chrome puede perder el evento "end" sin ella
-function speak(text) {
-  return new Promise((done) => {
-    if (!voiceOn || !window.speechSynthesis || !text) return done();
-    speechSynthesis.cancel();
-    const u = currentUtterance = new SpeechSynthesisUtterance(text.replace(/```[\s\S]*?```/g, ' (código en pantalla) '));
+// Lee en voz alta frase a frase, mientras la respuesta se está escribiendo.
+let speaker = null;
+function startSpeaker() {
+  stopSpeaker();
+  let at = 0;
+  let left = 0;
+  let ended = false;
+  let finish;
+  const alive = []; // Chrome puede perder el evento "end" sin una referencia
+  const finished = new Promise((r) => { finish = r; });
+  const check = () => { if (ended && left <= 0) finish(); };
+  const say = (text) => {
+    if (!voiceOn || !window.speechSynthesis || !/[\p{L}\p{N}]/u.test(text)) return;
+    const u = new SpeechSynthesisUtterance(text);
     u.lang = 'es-ES';
     const voices = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('es'));
     u.voice = voices.find((v) => /jorge|álvaro|alvaro|pablo|diego/i.test(v.name)) || voices[0] || null;
-    u.onend = u.onerror = () => done();
-    setState('speaking', 'Toca el círculo para interrumpir');
+    u.onend = u.onerror = () => { left--; check(); };
+    alive.push(u);
+    left++;
+    if (!rec) setState('speaking', 'Toca el círculo para interrumpir');
     speechSynthesis.speak(u);
-  });
+  };
+  const me = {
+    finished,
+    feed(full, end = false) {
+      if (speaker !== me) return;
+      for (;;) {
+        const rest = full.slice(at);
+        const code = rest.indexOf('```');
+        if (code === 0) {
+          const close = rest.indexOf('```', 3);
+          if (close < 0 && !end) return;
+          say('Te dejo el código en pantalla.');
+          at = close < 0 ? full.length : at + close + 3;
+          continue;
+        }
+        const text = code > 0 ? rest.slice(0, code) : rest;
+        const cut = text.match(/^[\s\S]*?(?:[.!?…:](?=\s)|\n)/)?.[0] ?? (code > 0 || end ? text : '');
+        if (!cut) break;
+        say(cut);
+        at += cut.length;
+      }
+      if (end) { ended = true; check(); }
+    },
+    stop() { ended = true; finish(); },
+  };
+  speaker = me;
+  return me;
+}
+function stopSpeaker() {
+  const old = speaker;
+  speaker = null;
+  window.speechSynthesis?.cancel();
+  old?.stop();
+}
+function refresh() {
+  $('send').disabled = working();
+  $('chats').textContent = unread.size ? `Chats (${unread.size})` : 'Chats';
+  if (rec || document.body.dataset.state === 'speaking' && speaker) return;
+  if (working()) setState('thinking', 'Pensando… Puedes salir, sigo yo');
+  else setState('idle', IDLE);
 }
 
 let rec = null;
 function listen() {
-  if (!Recognition || rec || busy) return;
+  if (!Recognition || rec || working()) return;
+  stopSpeaker();
   handsFree = true;
   let heard = '';
   let problem = '';
@@ -128,7 +183,13 @@ function listen() {
 
 $('orb').onclick = () => {
   if (rec) { handsFree = false; rec.abort(); return; }
-  if (document.body.dataset.state === 'speaking') { handsFree = false; speechSynthesis.cancel(); return; }
+  if (document.body.dataset.state === 'speaking') {
+    handsFree = false;
+    stopSpeaker();
+    setState('idle', IDLE);
+    refresh();
+    return;
+  }
   if (!Recognition) return $('input').focus();
   unlockSpeech();
   listen();
@@ -143,12 +204,6 @@ function unlockSpeech() {
 }
 
 /* ---------- Herramientas ---------- */
-async function getJSON(url) {
-  const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
-  if (!r.ok) throw new Error(`error ${r.status}`);
-  return r.json();
-}
-
 function beep() {
   try {
     const ctx = new AudioContext();
@@ -162,13 +217,15 @@ function beep() {
   } catch { /* sin audio */ }
 }
 
+function safeLink(url) {
+  try {
+    const u = new URL(url);
+    return ['https:', 'http:'].includes(u.protocol) ? u : null;
+  } catch { return null; }
+}
+
 const tools = {
-  async get_weather({ city }) {
-    const place = (await getJSON(`https://geocoding-api.open-meteo.com/v1/search?count=1&language=es&name=${encodeURIComponent(city)}`)).results?.[0];
-    if (!place) return 'Ciudad no encontrada.';
-    const w = await getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=3&timezone=auto`);
-    return { lugar: `${place.name}, ${place.country}`, nota: 'weather_code usa códigos WMO', actual: w.current, unidades: w.current_units, dias: w.daily };
-  },
+  ...webTools,
   set_timer({ seconds, label }) {
     const s = Number(seconds);
     if (!(s > 0 && s <= 86400)) return 'Duración no válida (máximo 24 horas).';
@@ -176,25 +233,17 @@ const tools = {
     setTimeout(() => {
       beep();
       show('note', `⏰ Se acabó el tiempo: ${name}`);
-      if (!busy && !rec && document.body.dataset.state === 'idle') {
-        speak(`Se acabó el tiempo: ${name}`).then(() => {
-          if (!busy && !rec) setState('idle', IDLE);
-        });
+      if (!working() && !rec && document.body.dataset.state === 'idle') {
+        const voice = startSpeaker();
+        voice.feed(`Se acabó el tiempo: ${name}`, true);
+        voice.finished.then(() => { if (speaker === voice) { speaker = null; refresh(); } });
       }
     }, s * 1000);
     show('note', `Temporizador en marcha: ${name}`);
     return 'Temporizador activado. Solo suena si la página sigue abierta.';
   },
-  show_link({ url, title }) {
-    const u = new URL(url);
-    if (!['https:', 'http:'].includes(u.protocol)) return 'Enlace no permitido.';
-    show('link', `${title || 'Abrir'} (${u.hostname})`, u.href);
-    return 'Botón mostrado. El usuario debe tocarlo para abrirlo.';
-  },
-  async search_wikipedia({ query }) {
-    const d = await getJSON(`https://es.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrlimit=3&prop=extracts&exintro=1&explaintext=1&exlimit=3&gsrsearch=${encodeURIComponent(query)}`);
-    const pages = Object.values(d.query?.pages ?? {}).map((p) => ({ titulo: p.title, texto: (p.extract ?? '').slice(0, 1500) }));
-    return pages.length ? pages : 'Sin resultados.';
+  show_link({ url }) {
+    return safeLink(url) ? 'Botón mostrado. El usuario debe tocarlo para abrirlo.' : 'Enlace no permitido.';
   },
   remember({ fact }) {
     if (!fact) return 'Nada que guardar.';
@@ -246,75 +295,214 @@ function compact(list) {
   });
 }
 
-function setBusy(value) {
-  busy = value;
-  for (const id of ['send', 'reset', 'chats']) $(id).disabled = value;
-}
+const networkError = () => Object.assign(new Error('Sin conexión. Revisa tu internet.'), { network: true });
 
-async function callAI(list, retry = true) {
+// Pide una respuesta y la va mostrando según llega.
+async function stream(id, job, req, retry = true) {
   const access = cloud
     ? { authorization: `Bearer ${await cloud.token()}` }
     : { 'x-access-code': encodeURIComponent(store.get('kairoai.code', '')) };
-  const r = await fetch('/api/chat', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...access },
-    body: JSON.stringify({ messages: list, memory, now: new Date().toLocaleString('es-ES', { dateStyle: 'full', timeStyle: 'short' }) }),
-  });
-  const data = await r.json().catch(() => ({}));
+  let r;
+  try {
+    r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...access },
+      body: JSON.stringify({
+        chatId: id, req, memory, messages: trim(chats[id].messages),
+        now: new Date().toLocaleString('es-ES', { dateStyle: 'full', timeStyle: 'short' }),
+      }),
+      signal: job.abort.signal,
+    });
+  } catch { throw networkError(); }
   if (r.status === 401 && retry && !cloud) {
     const code = prompt('Código de acceso de KairoAI:');
-    if (code) { store.set('kairoai.code', code.trim()); return callAI(list, false); }
+    if (code) { store.set('kairoai.code', code.trim()); return stream(id, job, req, false); }
   }
-  if (!r.ok) throw new Error(data.error || 'El servidor no responde. Inténtalo otra vez.');
-  return data.message;
+  if (!r.ok) {
+    const data = await r.json().catch(() => ({}));
+    throw new Error(data.error || 'El servidor no responde. Inténtalo otra vez.');
+  }
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    let part;
+    try { part = await reader.read(); } catch { throw networkError(); }
+    if (part.done) throw networkError();
+    buffer += decoder.decode(part.value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      const event = JSON.parse(line);
+      if (event.t === 'done') return event;
+      setLive(id, job, event.t === 'reset' ? '' : job.text + event.d);
+    }
+  }
 }
 
-async function ask(text) {
-  if (busy) return;
-  setBusy(true);
-  const mine = session;
-  show('user', text);
-  setState('thinking', 'Pensando…');
-  // Se trabaja en una copia: si algo falla, el historial no queda a medias.
-  const draft = [...messages, { role: 'user', content: text }];
-  let answer = '';
-  try {
-    for (let step = 0; step < 6; step++) {
-      const reply = await callAI(trim(draft));
-      if (mine !== session) return;
-      draft.push(reply);
-      if (!reply.tool_calls?.length) { answer = reply.content; break; }
-      setState('thinking', 'Trabajando en ello…');
-      const results = await Promise.all(reply.tool_calls.map(runTool));
-      if (mine !== session) return;
-      draft.push(...results);
-    }
-    if (!answer) throw new Error('Me he liado con esa petición. Prueba a decirla de otra forma.');
-    messages = compact(draft);
-    currentId ??= newId();
-    chats[currentId] = { title: chats[currentId]?.title ?? titleOf(messages), updated: Date.now(), messages };
-    persist(currentId);
-    show('bot', answer);
-  } catch (e) {
-    if (mine !== session) return;
-    handsFree = false;
-    show('error', e instanceof TypeError ? 'Sin conexión. Revisa tu internet.' : e.message);
-  } finally {
-    if (mine === session) setBusy(false);
+// Texto a medio escribir.
+function setLive(id, job, text) {
+  job.text = text;
+  if (id !== currentId) return;
+  if (!text) {
+    job.el?.remove();
+    job.el = null;
+    if (speaker === job.voice) { stopSpeaker(); job.voice = startSpeaker(); }
+    setState('thinking', 'Trabajando en ello…');
+    return;
   }
-  await speak(answer);
-  if (mine !== session || busy || rec) return;
-  if (handsFree) listen(); else setState('idle', IDLE);
+  const log = $('log');
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  if (!job.el?.isConnected) job.el = show('bot', '');
+  job.el.textContent = text;
+  if (atEnd) log.scrollTop = log.scrollHeight;
+  job.voice?.feed(text);
+}
+
+// La conexión se cortó (por ejemplo, al salir de la app): recoge lo que el
+// servidor haya dejado en la cuenta.
+async function recover(id, job, { req, at }) {
+  setLive(id, job, '');
+  while (jobs.get(id) === job) {
+    try {
+      const reply = (await cloud.load())?.replies?.[id];
+      if (reply?.req === req) return JSON.parse(reply.result);
+    } catch (e) { console.error(e); }
+    if (Date.now() - at > 70000) break;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  throw new Error('Se cortó la conexión antes de terminar.');
+}
+
+function unresolved(list) {
+  const done = new Set(list.filter((m) => m.role === 'tool').map((m) => m.tool_call_id));
+  return (list.findLast((m) => m.role === 'assistant')?.tool_calls ?? []).filter((c) => !done.has(c.id));
+}
+
+function add(id, ...list) {
+  chats[id].messages.push(...list);
+  chats[id].updated = Date.now();
+  if (id === currentId) list.forEach(paintMessage);
+}
+
+// Hace avanzar un chat hasta tener respuesta. Puede haber varios a la vez.
+async function run(id, aloud = true) {
+  if (jobs.has(id)) return;
+  const job = { text: '', el: null, voice: null, abort: null };
+  jobs.set(id, job);
+  if (id === currentId) {
+    $('log').querySelector('.retry')?.remove();
+    if (aloud) job.voice = startSpeaker();
+  }
+  refresh();
+  const alive = () => jobs.get(id) === job;
+  let error = '';
+  let text = '';
+  try {
+    for (let step = 0; step < 10; step++) {
+      const list = chats[id].messages;
+      const calls = unresolved(list);
+      if (calls.length) {
+        const results = await Promise.all(calls.map(runTool));
+        if (!alive()) return;
+        add(id, ...results);
+        persist(id);
+        continue;
+      }
+      if (list.at(-1).role === 'assistant') { text = list.at(-1).content; break; }
+
+      let result;
+      const waiting = chats[id].pending;
+      if (waiting && signedIn) result = await recover(id, job, waiting);
+      else {
+        const pending = chats[id].pending = { req: newId(), at: Date.now(), device };
+        persist(id);
+        job.abort = new AbortController();
+        try { result = await stream(id, job, pending.req); } catch (e) {
+          if (!alive()) return;
+          if (!e.network || !signedIn) throw e;
+          result = await recover(id, job, pending);
+        }
+      }
+      if (!alive()) return;
+      delete chats[id].pending;
+      if (result.error) throw new Error(result.error);
+      job.el?.remove();
+      job.el = null;
+      job.text = '';
+      add(id, ...result.messages);
+      persist(id);
+    }
+    if (!text) throw new Error('Me he liado con esa petición. Prueba a decirla de otra forma.');
+    chats[id].messages = compact(chats[id].messages);
+  } catch (e) {
+    if (!alive()) return;
+    console.error(e);
+    error = e.message;
+  }
+  jobs.delete(id);
+  job.el?.remove();
+  delete chats[id].pending;
+  persist(id);
+
+  if (id !== currentId || document.hidden) unread.add(id);
+  if (id !== currentId) return refresh();
+  if (error) {
+    handsFree = false;
+    if (speaker === job.voice) stopSpeaker();
+    setState('idle', IDLE);
+    show('error', error);
+    offerRetry();
+    return refresh();
+  }
+  job.voice?.feed(text, true);
+  refresh();
+  if (!job.voice) return;
+  await job.voice.finished;
+  if (speaker !== job.voice) return;
+  speaker = null;
+  setState('idle', IDLE);
+  refresh();
+  if (handsFree && !document.hidden) listen();
+}
+
+function ask(text) {
+  if (working()) return;
+  const id = currentId ??= newId();
+  chats[id] ??= { title: titleOf([{ role: 'user', content: text }]), updated: Date.now(), messages: [] };
+  delete chats[id].pending;
+  add(id, { role: 'user', content: text });
+  run(id);
+}
+
+// Retoma lo que este dispositivo dejó a medias al cerrarse.
+function resume() {
+  for (const [id, c] of Object.entries(chats)) {
+    if (c.pending?.device === device && !jobs.has(id)) run(id, false);
+  }
+}
+
+function offerRetry() {
+  const last = chats[currentId]?.messages.at(-1);
+  const waiting = Date.now() - (chats[currentId]?.pending?.at ?? 0) < 70000;
+  if (!last || working() || waiting || (last.role === 'assistant' && !last.tool_calls)) return;
+  const b = document.createElement('button');
+  b.className = 'retry';
+  b.type = 'button';
+  b.textContent = 'Reintentar';
+  b.onclick = () => { unlockSpeech(); delete chats[currentId].pending; run(currentId); };
+  $('log').append(b);
+  $('log').scrollTop = $('log').scrollHeight;
 }
 
 /* ---------- Interfaz ---------- */
 $('form').onsubmit = (e) => {
   e.preventDefault();
   const text = $('input').value.trim();
-  if (!text || busy) return;
+  if (!text || working()) return;
   handsFree = false;
   rec?.abort();
-  window.speechSynthesis?.cancel();
+  stopSpeaker();
   unlockSpeech();
   $('input').value = '';
   $('input').style.height = '';
@@ -329,7 +517,7 @@ function paintVoice() { $('voice').setAttribute('aria-pressed', voiceOn); }
 $('voice').onclick = () => {
   voiceOn = !voiceOn;
   store.set('kairoai.voice', voiceOn);
-  if (!voiceOn) window.speechSynthesis?.cancel();
+  if (!voiceOn && speaker) { stopSpeaker(); setState('idle', IDLE); refresh(); }
   paintVoice();
 };
 
@@ -346,21 +534,16 @@ function paintMemory() {
 }
 $('memory').onclick = () => { paintMemory(); $('memoryBox').showModal(); };
 
-function stopAll() {
-  session++;
-  setBusy(false);
+function openChat(id) {
   handsFree = false;
   rec?.abort();
-  window.speechSynthesis?.cancel();
+  stopSpeaker();
   setState('idle', IDLE);
-}
-
-function openChat(id) {
-  stopAll();
   currentId = id;
-  messages = chats[id]?.messages ?? [];
+  unread.delete(id);
   saveLocal();
   paintChat();
+  refresh();
 }
 $('reset').onclick = () => openChat(null);
 
@@ -372,7 +555,7 @@ function paintChats() {
     open.className = 'open';
     if (id === currentId) open.setAttribute('aria-current', 'true');
     const date = document.createElement('small');
-    date.textContent = new Date(c.updated).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    date.textContent = (jobs.has(id) ? 'Pensando…' : unread.has(id) ? 'Respuesta nueva' : '') || new Date(c.updated).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
     open.append(c.title, date);
     open.onclick = () => { $('chatsBox').close(); openChat(id); };
     const del = document.createElement('button');
@@ -380,8 +563,12 @@ function paintChats() {
     del.setAttribute('aria-label', `Borrar ${c.title}`);
     del.onclick = () => {
       if (!confirm(`¿Borrar «${c.title}»? No se puede recuperar.`)) return;
+      jobs.get(id)?.abort?.abort();
+      jobs.delete(id);
+      unread.delete(id);
       delete chats[id];
       persist(id);
+      refresh();
       if (id === currentId) openChat(null);
       paintChats();
     };
@@ -392,26 +579,41 @@ function paintChats() {
 }
 $('chats').onclick = () => { paintChats(); $('chatsBox').showModal(); };
 
+function paintMessage(m) {
+  if (m.role === 'tool') return;
+  if (m.content) show(m.role === 'user' ? 'user' : 'bot', m.content);
+  for (const c of m.tool_calls ?? []) {
+    if (c.function.name !== 'show_link') continue;
+    let args = {};
+    try { args = JSON.parse(c.function.arguments); } catch { /* enlace mal escrito */ }
+    const u = safeLink(args.url);
+    if (u) show('link', `${args.title || 'Abrir'} (${u.hostname})`, u.href);
+  }
+}
+
 function paintChat() {
   $('log').replaceChildren();
-  for (const m of messages) if (m.role !== 'tool' && m.content) show(m.role === 'user' ? 'user' : 'bot', m.content);
-  if (!messages.length) show('bot', 'A su servicio. ¿En qué puedo ayudarle hoy?');
+  const list = chats[currentId]?.messages ?? [];
+  list.forEach(paintMessage);
+  if (!list.length) show('bot', 'A su servicio. ¿En qué puedo ayudarle hoy?');
+  const job = jobs.get(currentId);
+  if (job?.text) setLive(currentId, job, job.text);
+  offerRetry();
 }
 
 /* ---------- Cuenta de Google ---------- */
 async function loadCloud() {
   await saving;
-  const mine = session;
   const data = await cloud.load();
-  if (mine !== session || busy) return;
-  const before = JSON.stringify(messages);
+  if (!signedIn) return;
+  const before = JSON.stringify(chats[currentId]?.messages);
   if (data) {
     // Manda lo que hay en la cuenta, salvo lo que aquí esté pendiente de subir.
     const merged = {};
     for (const [id, c] of Object.entries(data.chats ?? {})) {
-      if (!(id in dirty)) merged[id] = { ...c, messages: JSON.parse(c.messages) };
+      if (!(id in dirty) && !jobs.has(id)) merged[id] = { ...c, messages: JSON.parse(c.messages) };
     }
-    for (const id of Object.keys(dirty)) if (chats[id]) merged[id] = chats[id];
+    for (const id of [...Object.keys(dirty), ...jobs.keys()]) if (chats[id]) merged[id] = chats[id];
     if (data.chat) { // formato antiguo: un solo chat
       const old = JSON.parse(data.chat);
       const same = Object.values(merged).some((c) => titleOf(c.messages) === titleOf(old) && c.messages.length >= old.length);
@@ -427,9 +629,10 @@ async function loadCloud() {
     for (const key of [...Object.keys(chats), MEMORY]) dirty[key] ??= 1;
   }
   if (currentId && !chats[currentId]) currentId = null;
-  messages = chats[currentId]?.messages ?? [];
   persist();
-  if (JSON.stringify(messages) !== before) paintChat();
+  if (JSON.stringify(chats[currentId]?.messages) !== before) paintChat();
+  resume();
+  refresh();
 }
 
 async function onUser(user) {
@@ -437,14 +640,14 @@ async function onUser(user) {
     if (!$('account').hidden) { // al cerrar sesión no se deja nada en el dispositivo
       signedIn = false;
       $('account').hidden = true;
-      stopAll();
-      messages = [];
+      for (const job of jobs.values()) job.abort?.abort();
+      jobs.clear();
+      unread.clear();
       memory = [];
       chats = {};
       dirty = {};
       currentId = null;
-      saveLocal();
-      paintChat();
+      openChat(null);
     }
     document.body.dataset.login = 'out';
     return;
@@ -494,9 +697,15 @@ $('logout').onclick = async () => {
   $('memoryBox').close();
   await cloud.logout();
 };
-// Al volver a la app, trae lo que se haya hablado en otro dispositivo.
+// Al volver a la app: el iPhone corta las conexiones en segundo plano, así que
+// se dejan de esperar y se recoge la respuesta de la cuenta.
+let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && signedIn && !busy) loadCloud().catch(console.error);
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (!signedIn) return;
+  if (hiddenAt && Date.now() - hiddenAt > 3000) for (const job of jobs.values()) job.abort?.abort();
+  unread.delete(currentId);
+  loadCloud().catch(console.error);
 });
 
 if (legacy.length) {
@@ -506,4 +715,5 @@ if (legacy.length) {
 paintVoice();
 setState('idle', IDLE);
 paintChat();
+refresh();
 if (firebaseConfig) startAccount();

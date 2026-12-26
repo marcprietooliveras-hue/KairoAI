@@ -27,9 +27,12 @@ export function connect(config, onUser) {
     // Escribe solo lo que ha cambiado; un chat a null se borra.
     save({ chats, ...rest }) {
       const entries = Object.entries(chats).map(([id, c]) => [id, c ?? deleteField()]);
+      const done = Object.entries(chats).filter(([, c]) => !c?.pending);
       return setDoc(ref(), {
         ...rest,
         ...(entries.length ? { chats: Object.fromEntries(entries) } : {}),
+        // Respuestas que ya se han recogido.
+        ...(done.length ? { replies: Object.fromEntries(done.map(([id]) => [id, deleteField()])) } : {}),
         chat: deleteField(), // formato antiguo, de un solo chat
         updated: Date.now(),
       }, { merge: true });

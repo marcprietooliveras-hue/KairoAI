@@ -13,7 +13,10 @@ createServer(async (req, res) => {
     const r = await POST(new Request('http://x/api/chat', {
       method: 'POST', headers: req.headers, body: Buffer.concat(chunks),
     }));
-    res.writeHead(r.status, { 'content-type': 'application/json' }).end(await r.text());
+    res.writeHead(r.status, { 'content-type': r.headers.get('content-type') });
+    res.on('error', () => {});
+    for await (const chunk of r.body) { if (res.destroyed) break; res.write(chunk); }
+    res.end();
     return;
   }
   const file = path === '/' ? 'index.html' : path.slice(1);

@@ -53,3 +53,4 @@ dialog ul { list-style:none; padding:0; max-height:45vh; overflow:auto }
 dialog li { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:8px 0; border-top:1px solid var(--line); overflow-wrap:anywhere }
 @media (max-width:480px) { header { padding:12px; gap:8px } nav { gap:4px } h1 { font-size:14px; letter-spacing:.04em } nav button { padding:7px 8px; font-size:13px } #log,#form { padding-inline:14px } }
 @media (prefers-reduced-motion:reduce) { #orb i,#orb b { animation:none!important } }
+.retry { align-self:flex-start; background:none; border:1px solid var(--line); border-radius:8px; padding:8px 14px }
