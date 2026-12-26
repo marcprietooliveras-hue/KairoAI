@@ -26,6 +26,10 @@ Asistente con voz, chat, memoria, tiempo, temporizadores, enlaces y Wikipedia.
 
 En https://dash.cloudflare.com abre Workers AI > REST API, crea un token de Workers AI y copia el Account ID. Añade en Vercel `CLOUDFLARE_ACCOUNT_ID` y `CLOUDFLARE_API_TOKEN` y haz Redeploy. Entender fotos no necesita nada extra.
 
+## Buscar en internet (opcional)
+
+Crea una clave gratuita en https://app.tavily.com, añádela en Vercel como `TAVILY_API_KEY` y haz Redeploy.
+
 ## Probarlo en tu PC
 
 Con Node 20.6 o superior: copia `.env.example` como `.env`, pon tu clave, ejecuta `npm run local` y abre http://localhost:3000

@@ -62,3 +62,4 @@ dialog li { display:flex; justify-content:space-between; align-items:center; gap
 .picture.mine { align-self:flex-end }
 .picture img { display:block; max-width:min(320px,70vw); max-height:320px; border-radius:12px }
 #imageBox { width:auto; max-width:96vw; padding:12px } #imageBox img { display:block; max-width:100%; max-height:75dvh; margin-bottom:12px; border-radius:8px }
+.sources { white-space:normal } .sources a { display:inline-block; margin:2px 6px 2px 0; color:var(--glow) }

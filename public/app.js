@@ -713,10 +713,26 @@ function paintChats() {
 }
 $('chats').onclick = () => { paintChats(); $('chatsBox').showModal(); };
 
+function showSources(list) {
+  const el = show('note sources', 'Fuentes: ');
+  for (const { url, title } of list) {
+    const u = safeLink(url);
+    if (!u) continue;
+    const a = document.createElement('a');
+    a.href = u.href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.title = title;
+    a.textContent = u.hostname.replace(/^www\./, '');
+    el.append(a, ' ');
+  }
+}
+
 function paintMessage(m) {
   m.images?.forEach((id) => showImage(id).classList.toggle('mine', m.role === 'user'));
   if (m.role === 'tool') return;
   if (m.content) show(m.role === 'user' ? 'user' : 'bot', m.content);
+  if (m.sources?.length) showSources(m.sources);
   for (const c of m.tool_calls ?? []) {
     if (c.function.name !== 'show_link') continue;
     let args = {};
