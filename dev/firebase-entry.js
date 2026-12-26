@@ -1,0 +1,29 @@
+// Fuente de public/firebase.js. Para regenerarlo: npm run bundle
+import { initializeApp } from 'firebase/app';
+import {
+  initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserPopupRedirectResolver,
+  GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut,
+} from 'firebase/auth';
+import { getFirestore, doc, getDoc, setDoc } from 'firebase/firestore/lite';
+
+export function connect(config, onUser) {
+  const app = initializeApp(config);
+  const auth = initializeAuth(app, {
+    persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+    popupRedirectResolver: browserPopupRedirectResolver,
+  });
+  auth.languageCode = 'es';
+  const ref = () => doc(getFirestore(app), 'users', auth.currentUser.uid);
+  onAuthStateChanged(auth, onUser);
+  return {
+    login() {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      return signInWithPopup(auth, provider);
+    },
+    logout: () => signOut(auth),
+    token: () => auth.currentUser.getIdToken(),
+    async load() { return (await getDoc(ref())).data(); },
+    save: (data) => setDoc(ref(), data),
+  };
+}

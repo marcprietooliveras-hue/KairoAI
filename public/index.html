@@ -9,6 +9,12 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body data-state="idle">
+<section id="loginBox">
+  <h2>KairoAI</h2>
+  <p>Entra con tu cuenta para guardar tus chats y tu memoria.</p>
+  <button id="login" type="button">Continuar con Google</button>
+  <p id="loginError" role="alert"></p>
+</section>
 <header>
   <h1>KairoAI</h1>
   <nav>
@@ -30,8 +36,9 @@
 </form>
 <dialog id="memoryBox">
   <h2>Lo que recuerdo de ti</h2>
-  <p>Se guarda solo en este navegador y se envía a la IA con cada mensaje.</p>
+  <p>Se envía a la IA con cada mensaje.</p>
   <ul id="memoryList"></ul>
+  <p id="account" hidden>Sesión: <span id="accountEmail"></span><br><button id="logout" type="button">Cerrar sesión</button></p>
   <form method="dialog"><button>Cerrar</button></form>
 </dialog>
 <script type="module" src="app.js"></script>

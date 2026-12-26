@@ -11,8 +11,16 @@ Asistente con voz, chat, memoria, tiempo, temporizadores, enlaces y Wikipedia.
 5. En **Environment Variables** añade:
    - `GEMINI_API_KEY`: tu clave
    - `GROQ_API_KEY`: opcional
-   - `ACCESS_CODE`: una contraseña inventada, para que otros no gasten tu límite
+   - `ACCESS_CODE`: una contraseña inventada, para que solo entres tú
 6. Pulsa **Deploy**. Si cambias una variable después, haz "Redeploy".
+
+## Inicio de sesión con Google (opcional)
+
+1. Crea en https://console.firebase.google.com un proyecto **nuevo**, distinto del de Gemini, con el plan Spark.
+2. Authentication: activa el proveedor Google y añade tu dominio `.vercel.app` en "Dominios autorizados".
+3. Firestore: crea la base de datos en modo producción y pega `firestore.rules` en la pestaña "Reglas".
+4. Copia el `firebaseConfig` de tu app web en `public/firebase-config.js`.
+5. En Vercel añade `ALLOWED_EMAILS` con tu correo y haz Redeploy. `ACCESS_CODE` deja de usarse.
 
 ## Probarlo en tu PC
 
@@ -26,7 +34,8 @@ Con Node 20.6 o superior: copia `.env.example` como `.env`, pon tu clave, ejecut
 
 ## A tener en cuenta
 
-- En el plan gratuito, Google puede usar las conversaciones para mejorar sus productos. No escribas datos sensibles.
+- Las conversaciones se envían a Google. No escribas datos sensibles.
+- Con el Gemini gratuito, usa la app solo tú: sus condiciones piden el plan de pago para ofrecerla a otros usuarios en la UE.
 - El dictado funciona en Chrome, Edge y Safari, y puede enviar el audio al fabricante del navegador.
 - Los temporizadores solo suenan con la página abierta.
 - El plan gratuito de Vercel es para uso personal, no comercial.

@@ -1,3 +1,5 @@
+import { firebaseConfig } from './firebase-config.js';
+
 const $ = (id) => document.getElementById(id);
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
@@ -9,7 +11,24 @@ let memory = store.get('kairoai.memory', []);
 let voiceOn = store.get('kairoai.voice', true);
 let busy = false;
 let handsFree = false; // tras hablar por el micro, vuelve a escuchar al responder
+let cloud = null;      // conexión con la cuenta de Google, si está activada
+let signedIn = false;
 let session = 0;       // cambia al empezar otro chat, para descartar respuestas viejas
+
+// Guarda en este dispositivo y, con sesión iniciada, también en la cuenta.
+let saving = Promise.resolve();
+let unsaved = false;
+function persist() {
+  store.set('kairoai.chat', messages);
+  store.set('kairoai.memory', memory);
+  if (!signedIn) return;
+  unsaved = true;
+  const data = { chat: JSON.stringify(messages), memory: [...memory], updated: Date.now() };
+  saving = saving.then(() => cloud.save(data)).then(() => { unsaved = false; }, (e) => {
+    console.error(e);
+    show('error', 'No he podido guardar el chat en tu cuenta. Sigue guardado en este dispositivo.');
+  });
+}
 
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 const IDLE = Recognition ? 'Toca el círculo para hablar' : 'Escríbeme abajo (este navegador no permite dictado)';
@@ -142,14 +161,14 @@ const tools = {
     if (!fact) return 'Nada que guardar.';
     if (memory.length >= 50) return 'Memoria llena: hay que borrar algún recuerdo antes.';
     memory.push(String(fact).slice(0, 300));
-    store.set('kairoai.memory', memory);
+    persist();
     return 'Guardado.';
   },
   forget({ text }) {
     if (!text) return 'Falta el texto.';
     const before = memory.length;
     memory = memory.filter((m) => !m.toLowerCase().includes(String(text).toLowerCase()));
-    store.set('kairoai.memory', memory);
+    persist();
     return `Recuerdos borrados: ${before - memory.length}.`;
   },
 };
@@ -180,13 +199,16 @@ function trim(list, max = 30, chars = 45000) {
 }
 
 async function callAI(list, retry = true) {
+  const access = cloud
+    ? { authorization: `Bearer ${await cloud.token()}` }
+    : { 'x-access-code': encodeURIComponent(store.get('kairoai.code', '')) };
   const r = await fetch('/api/chat', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-access-code': encodeURIComponent(store.get('kairoai.code', '')) },
+    headers: { 'content-type': 'application/json', ...access },
     body: JSON.stringify({ messages: list, memory, now: new Date().toLocaleString('es-ES', { dateStyle: 'full', timeStyle: 'short' }) }),
   });
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && retry) {
+  if (r.status === 401 && retry && !cloud) {
     const code = prompt('Código de acceso de KairoAI:');
     if (code) { store.set('kairoai.code', code.trim()); return callAI(list, false); }
   }
@@ -217,7 +239,7 @@ async function ask(text) {
     }
     if (!answer) throw new Error('Me he liado con esa petición. Prueba a decirla de otra forma.');
     messages = draft;
-    store.set('kairoai.chat', messages);
+    persist();
     show('bot', answer);
   } catch (e) {
     if (mine !== session) return;
@@ -262,7 +284,7 @@ function paintMemory() {
     const li = document.createElement('li');
     const b = document.createElement('button');
     b.textContent = 'Borrar';
-    b.onclick = () => { memory.splice(i, 1); store.set('kairoai.memory', memory); paintMemory(); };
+    b.onclick = () => { memory.splice(i, 1); persist(); paintMemory(); };
     li.append(fact, b);
     return li;
   }));
@@ -270,24 +292,108 @@ function paintMemory() {
 }
 $('memory').onclick = () => { paintMemory(); $('memoryBox').showModal(); };
 
-$('reset').onclick = () => {
+function stopAll() {
   session++;
   busy = false;
   handsFree = false;
   rec?.abort();
   window.speechSynthesis?.cancel();
-  messages = [];
-  store.set('kairoai.chat', messages);
-  $('log').replaceChildren();
   $('send').disabled = false;
   setState('idle', IDLE);
-  greet();
+}
+
+$('reset').onclick = () => {
+  stopAll();
+  messages = [];
+  persist();
+  paintChat();
 };
 
-function greet() { show('bot', 'A su servicio. ¿En qué puedo ayudarle hoy?'); }
+function paintChat() {
+  $('log').replaceChildren();
+  for (const m of messages) if (m.role !== 'tool' && m.content) show(m.role === 'user' ? 'user' : 'bot', m.content);
+  if (!messages.length) show('bot', 'A su servicio. ¿En qué puedo ayudarle hoy?');
+}
+
+/* ---------- Cuenta de Google ---------- */
+async function loadCloud() {
+  const mine = session;
+  const data = await cloud.load();
+  if (mine !== session || busy) return;
+  if (!data) return persist(); // primera vez: sube lo que hubiera en el dispositivo
+  if (data.chat === JSON.stringify(messages) && JSON.stringify(data.memory) === JSON.stringify(memory)) return;
+  messages = JSON.parse(data.chat);
+  memory = data.memory;
+  store.set('kairoai.chat', messages);
+  store.set('kairoai.memory', memory);
+  paintChat();
+}
+
+async function onUser(user) {
+  if (!user) {
+    if (!$('account').hidden) { // al cerrar sesión no se deja nada en el dispositivo
+      signedIn = false;
+      $('account').hidden = true;
+      stopAll();
+      messages = [];
+      memory = [];
+      persist();
+      paintChat();
+    }
+    document.body.dataset.login = 'out';
+    return;
+  }
+  $('loginError').textContent = '';
+  $('accountEmail').textContent = user.email;
+  $('account').hidden = false;
+  try {
+    signedIn = true;
+    await loadCloud();
+  } catch (e) {
+    console.error(e);
+    signedIn = false; // sin leer la cuenta no se escribe, para no pisar nada
+    show('error', 'No he podido leer tus chats guardados. Recarga la página para intentarlo otra vez.');
+  }
+  document.body.dataset.login = 'in';
+}
+
+async function startAccount() {
+  document.body.dataset.login = 'loading';
+  try {
+    const { connect } = await import('./firebase.js');
+    cloud = connect(firebaseConfig, onUser);
+  } catch (e) {
+    console.error(e);
+    document.body.dataset.login = 'out';
+    $('loginError').textContent = 'No se ha podido cargar el inicio de sesión. Recarga la página.';
+  }
+}
+
+$('login').onclick = async () => {
+  if (!cloud) return location.reload();
+  $('loginError').textContent = '';
+  try { await cloud.login(); } catch (e) {
+    console.error(e);
+    $('loginError').textContent = {
+      'auth/popup-closed-by-user': 'Has cerrado la ventana antes de terminar.',
+      'auth/cancelled-popup-request': '',
+      'auth/popup-blocked': 'El navegador ha bloqueado la ventana. Permite las ventanas emergentes y prueba otra vez.',
+      'auth/unauthorized-domain': 'Falta añadir esta web en Firebase: Authentication, Configuración, Dominios autorizados.',
+    }[e.code] ?? `No se ha podido entrar (${e.code || e.message}).`;
+  }
+};
+$('logout').onclick = async () => {
+  await saving;
+  if (unsaved && !confirm('Hay cambios sin guardar en tu cuenta y se perderán. ¿Salir igualmente?')) return;
+  $('memoryBox').close();
+  await cloud.logout();
+};
+// Al volver a la app, trae lo que se haya hablado en otro dispositivo.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && signedIn && !busy && !unsaved) loadCloud().catch(console.error);
+});
 
 paintVoice();
 setState('idle', IDLE);
-if (messages.length) {
-  for (const m of messages) if (m.role !== 'tool' && m.content) show(m.role === 'user' ? 'user' : 'bot', m.content);
-} else greet();
+paintChat();
+if (firebaseConfig) startAccount();

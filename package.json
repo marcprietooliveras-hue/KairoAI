@@ -3,6 +3,8 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "scripts": { "local": "node --env-file=.env dev/local.mjs" },
+  "scripts": { "local": "node --env-file=.env dev/local.mjs",
+    "bundle": "npm i --no-save --no-package-lock firebase@13.5.1 esbuild && esbuild dev/firebase-entry.js --bundle --minify --format=esm --target=safari16 --legal-comments=inline --outfile=public/firebase.js"
+  },
   "engines": { "node": ">=20.6" }
 }
