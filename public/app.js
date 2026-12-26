@@ -1,5 +1,6 @@
 import { firebaseConfig } from './firebase-config.js';
 import { webTools } from './web-tools.js';
+import { appLink } from './apps.js';
 import { putImage, getImage, dropImage, clearImages, toURL, shrink } from './images.js';
 
 const $ = (id) => document.getElementById(id);
@@ -32,6 +33,7 @@ const unread = new Set(); // chats que han terminado sin estar a la vista
 const working = () => jobs.has(currentId);
 let memory = store.get('kairoai.memory', []);
 let voiceOn = store.get('kairoai.voice', true);
+let wakeOn = false;    // escuchando «Oye Kairo»
 let handsFree = false; // tras hablar por el micro, vuelve a escuchar al responder
 let cloud = null;      // conexión con la cuenta de Google, si está activada
 let signedIn = false;
@@ -76,7 +78,9 @@ async function flush() {
 }
 
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-const IDLE = Recognition ? 'Toca el círculo para hablar' : 'Escríbeme abajo (este navegador no permite dictado)';
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const idleText = () => (!Recognition ? 'Escríbeme abajo (este navegador no permite dictado)'
+  : wakeOn ? 'Di «Oye Kairo» o toca el círculo' : 'Toca el círculo para hablar');
 
 function setState(state, text) {
   document.body.dataset.state = state;
@@ -135,6 +139,7 @@ function startSpeaker() {
     u.onend = u.onerror = () => { left--; check(); };
     alive.push(u);
     left++;
+    stopWake();
     if (!rec) setState('speaking', 'Toca el círculo para interrumpir');
     speechSynthesis.speak(u);
   };
@@ -175,14 +180,83 @@ function refresh() {
   $('send').disabled = working();
   $('chats').textContent = unread.size ? `Chats (${unread.size})` : 'Chats';
   if (rec || document.body.dataset.state === 'speaking' && speaker) return;
-  if (working()) setState('thinking', 'Pensando… Puedes salir, sigo yo');
-  else setState('idle', IDLE);
+  if (working()) { stopWake(); setState('thinking', 'Pensando… Puedes salir, sigo yo'); return; }
+  setState('idle', idleText());
+  startWake();
+}
+
+/* «Oye Kairo»: escucha seguida mientras la app está abierta y en reposo. */
+const WAKE = /(?:^|\s)(?:oye|hey|ey|eh|ei|hola|ok|okey)[\s,]+(?:kairo|cairo|kayro|kairos|cairos|kyro|kiro|jairo)(?=$|[\s,.!?¿¡])[\s,.!?]*/i;
+let wake = null;
+let afterWake = null; // qué hacer cuando el micrófono quede libre
+let quickEnds = 0;
+let screenLock = null;
+
+function startWake() {
+  if (!wakeOn || wake || rec || working() || speaker || document.hidden || document.body.dataset.login === 'out') return;
+  const mine = wake = new Recognition();
+  const began = Date.now();
+  let timer;
+  mine.lang = 'es-ES';
+  mine.continuous = true;
+  mine.interimResults = true;
+  mine.onresult = (e) => {
+    const heard = [...e.results].map((r) => r[0].transcript).join(' ').normalize('NFC');
+    const hit = heard.match(WAKE);
+    if (!hit || wake !== mine) return;
+    const order = heard.slice(hit.index + hit[0].length).trim();
+    setState('listening', order || 'Dime…');
+    clearTimeout(timer);
+    // Espera a que termine la frase.
+    timer = setTimeout(() => stopWake(() => {
+      handsFree = true;
+      if (order) ask(order); else { beep([0]); listen(); }
+    }), order ? 1300 : 700);
+  };
+  mine.onerror = (e) => {
+    if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(e.error)) {
+      setWake(false);
+      show('error', 'Permite el micrófono en tu navegador para usar «Oye Kairo».');
+    }
+  };
+  mine.onend = () => {
+    clearTimeout(timer);
+    wake = null;
+    const next = afterWake;
+    afterWake = null;
+    if (next) return next();
+    quickEnds = Date.now() - began < 1500 ? quickEnds + 1 : 0;
+    if (quickEnds > 5) {
+      quickEnds = 0;
+      setWake(false);
+      show('error', 'Tu móvil ha cortado la escucha de «Oye Kairo». Vuelve a activarla cuando quieras.');
+      return;
+    }
+    setTimeout(refresh, 300);
+  };
+  try { mine.start(); } catch { wake = null; }
+}
+function stopWake(next = null) {
+  if (!wake) return next?.();
+  afterWake = next ?? (() => refresh());
+  wake.abort();
+}
+async function setWake(on) {
+  wakeOn = on;
+  $('wake').setAttribute('aria-pressed', on);
+  if (!on) stopWake();
+  refresh();
+  try {
+    if (on) screenLock = await navigator.wakeLock?.request('screen');
+    else { await screenLock?.release(); screenLock = null; }
+  } catch { /* la pantalla se apagará como siempre */ }
 }
 
 let rec = null;
 function listen() {
   if (!Recognition || rec || working()) return;
   stopSpeaker();
+  if (wake) return stopWake(listen);
   handsFree = true;
   let heard = '';
   let problem = '';
@@ -198,10 +272,11 @@ function listen() {
     rec = null;
     if (heard.trim() && handsFree) return ask(heard.trim());
     handsFree = false;
-    setState('idle', problem === 'not-allowed' ? 'Permite el micrófono en tu navegador para hablar' : IDLE);
+    if (problem === 'not-allowed') setState('idle', 'Permite el micrófono en tu navegador para hablar');
+    else refresh();
   };
   setState('listening', 'Te escucho…');
-  try { rec.start(); } catch { rec = null; handsFree = false; setState('idle', IDLE); }
+  try { rec.start(); } catch { rec = null; handsFree = false; setState('idle', idleText()); }
 }
 
 $('orb').onclick = () => {
@@ -209,7 +284,7 @@ $('orb').onclick = () => {
   if (document.body.dataset.state === 'speaking') {
     handsFree = false;
     stopSpeaker();
-    setState('idle', IDLE);
+    setState('idle', idleText());
     refresh();
     return;
   }
@@ -227,10 +302,10 @@ function unlockSpeech() {
 }
 
 /* ---------- Herramientas ---------- */
-function beep() {
+function beep(times = [0, 0.3, 0.6]) {
   try {
     const ctx = new AudioContext();
-    for (const t of [0, 0.3, 0.6]) {
+    for (const t of times) {
       const o = ctx.createOscillator(), g = ctx.createGain();
       o.frequency.value = 880; g.gain.value = 0.15;
       o.connect(g).connect(ctx.destination);
@@ -267,6 +342,12 @@ const tools = {
   },
   show_link({ url }) {
     return safeLink(url) ? 'Botón mostrado. El usuario debe tocarlo para abrirlo.' : 'Enlace no permitido.';
+  },
+  open_app(args) {
+    const link = appLink(args, isIOS);
+    if (!link) return 'No se puede abrir: falta algún dato o este dispositivo no lo permite.';
+    if (link.auto && !document.hidden) setTimeout(() => { location.href = link.url; }, 300);
+    return 'Botón mostrado y preparado. El usuario tiene que tocarlo si no se abre solo, y enviar o confirmar él.';
   },
   remember({ fact }) {
     if (!fact) return 'Nada que guardar.';
@@ -550,7 +631,7 @@ async function run(id, aloud = true) {
   if (error) {
     handsFree = false;
     if (speaker === job.voice) stopSpeaker();
-    setState('idle', IDLE);
+    setState('idle', idleText());
     show('error', error);
     offerRetry();
     return refresh();
@@ -561,7 +642,7 @@ async function run(id, aloud = true) {
   await job.voice.finished;
   if (speaker !== job.voice) return;
   speaker = null;
-  setState('idle', IDLE);
+  setState('idle', idleText());
   refresh();
   if (handsFree && !document.hidden) listen();
 }
@@ -663,11 +744,14 @@ $('saveImage').onclick = async () => {
   a.click();
 };
 
+$('wake').hidden = !Recognition;
+$('wake').onclick = () => { unlockSpeech(); setWake(!wakeOn); };
+
 function paintVoice() { $('voice').setAttribute('aria-pressed', voiceOn); }
 $('voice').onclick = () => {
   voiceOn = !voiceOn;
   store.set('kairoai.voice', voiceOn);
-  if (!voiceOn && speaker) { stopSpeaker(); setState('idle', IDLE); refresh(); }
+  if (!voiceOn && speaker) { stopSpeaker(); setState('idle', idleText()); refresh(); }
   paintVoice();
 };
 
@@ -688,7 +772,7 @@ function openChat(id) {
   handsFree = false;
   rec?.abort();
   stopSpeaker();
-  setState('idle', IDLE);
+  setState('idle', idleText());
   currentId = id;
   unread.delete(id);
   saveLocal();
@@ -756,9 +840,14 @@ function paintMessage(m) {
   if (m.content) show(m.role === 'user' ? 'user' : 'bot', m.content);
   if (m.sources?.length) showSources(m.sources);
   for (const c of m.tool_calls ?? []) {
-    if (c.function.name !== 'show_link') continue;
+    if (!['show_link', 'open_app'].includes(c.function.name)) continue;
     let args = {};
     try { args = JSON.parse(c.function.arguments); } catch { /* enlace mal escrito */ }
+    if (c.function.name === 'open_app') {
+      const link = appLink(args, isIOS);
+      if (link) show('link', link.label, link.url);
+      continue;
+    }
     const u = safeLink(args.url);
     if (u) show('link', `${args.title || 'Abrir'} (${u.hostname})`, u.href);
   }
@@ -930,7 +1019,8 @@ $('removeAccount').onclick = async () => {
 // se dejan de esperar y se recoge la respuesta de la cuenta.
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (document.hidden) { hiddenAt = Date.now(); stopWake(); return; }
+  if (wakeOn) setWake(true);
   if (!signedIn) return;
   if (hiddenAt && Date.now() - hiddenAt > 3000) for (const job of jobs.values()) job.abort?.abort();
   unread.delete(currentId);
@@ -942,7 +1032,7 @@ if (legacy.length) {
   localStorage.removeItem('kairoai.chat');
 }
 paintVoice();
-setState('idle', IDLE);
+setState('idle', idleText());
 paintChat();
 refresh();
 if (firebaseConfig) startAccount();

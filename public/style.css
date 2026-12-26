@@ -71,3 +71,5 @@ dialog li { display:flex; justify-content:space-between; align-items:center; gap
 #accept { border:0; border-radius:10px; padding:13px 30px; background:#59d6ff; color:#04202c; font-weight:600 } #accept:disabled { opacity:.4; cursor:default }
 #decline { margin-top:6px; border:0; padding:10px; background:none; color:var(--dim) }
 [data-role=guest] #photo { display:none }
+#wake { display:block; margin:10px auto 0; padding:6px 14px; border:1px solid var(--line); border-radius:99px; background:none; color:var(--dim); font-size:14px }
+#wake[hidden] { display:none } #wake[aria-pressed=true] { border-color:#7dffb8; color:#7dffb8 }
