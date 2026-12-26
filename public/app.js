@@ -6,7 +6,23 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* sin espacio o bloqueado */ } },
 };
 
-let messages = store.get('kairoai.chat', []);
+// chats: { id: { title, updated, messages } }. "messages" es el chat abierto.
+let chats = store.get('kairoai.chats', {});
+let currentId = store.get('kairoai.current', null);
+// Cambios pendientes de subir a la cuenta: { id del chat o MEMORY: marca }
+let dirty = store.get('kairoai.dirty', {});
+const MEMORY = '$memory';
+const newId = () => `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+const titleOf = (list) => (list.find((m) => m.role === 'user')?.content ?? 'Chat').replace(/\s+/g, ' ').trim().slice(0, 60);
+
+// Versión anterior: había un único chat.
+const legacy = store.get('kairoai.chat', []);
+if (legacy.length) {
+  currentId = newId();
+  chats[currentId] = { title: titleOf(legacy), updated: Date.now(), messages: legacy };
+  dirty[currentId] = 1;
+}
+let messages = chats[currentId]?.messages ?? [];
 let memory = store.get('kairoai.memory', []);
 let voiceOn = store.get('kairoai.voice', true);
 let busy = false;
@@ -15,19 +31,42 @@ let cloud = null;      // conexión con la cuenta de Google, si está activada
 let signedIn = false;
 let session = 0;       // cambia al empezar otro chat, para descartar respuestas viejas
 
+function saveLocal() {
+  store.set('kairoai.chats', chats);
+  store.set('kairoai.current', currentId);
+  store.set('kairoai.memory', memory);
+  store.set('kairoai.dirty', dirty);
+}
+
 // Guarda en este dispositivo y, con sesión iniciada, también en la cuenta.
 let saving = Promise.resolve();
-let unsaved = false;
-function persist() {
-  store.set('kairoai.chat', messages);
-  store.set('kairoai.memory', memory);
-  if (!signedIn) return;
-  unsaved = true;
-  const data = { chat: JSON.stringify(messages), memory: [...memory], updated: Date.now() };
-  saving = saving.then(() => cloud.save(data)).then(() => { unsaved = false; }, (e) => {
+const pending = () => Object.keys(dirty).length > 0;
+function persist(...changed) {
+  for (const key of changed) dirty[key] = (dirty[key] ?? 0) + 1;
+  saveLocal();
+  if (signedIn) saving = saving.then(flush);
+}
+
+async function flush() {
+  if (!signedIn || !pending()) return;
+  const sent = { ...dirty };
+  const data = { chats: {} };
+  for (const key of Object.keys(sent)) {
+    if (key === MEMORY) data.memory = [...memory];
+    else data.chats[key] = chats[key] ? { ...chats[key], messages: JSON.stringify(chats[key].messages) } : null;
+  }
+  try {
+    if (new Blob([JSON.stringify(chats)]).size > 850_000 && Object.values(data.chats).some(Boolean)) {
+      show('error', 'Tu cuenta está llena. Borra algún chat antiguo para seguir guardando.');
+      return;
+    }
+    await cloud.save(data);
+    for (const key of Object.keys(sent)) if (dirty[key] === sent[key]) delete dirty[key];
+    saveLocal();
+  } catch (e) {
     console.error(e);
-    show('error', 'No he podido guardar el chat en tu cuenta. Sigue guardado en este dispositivo.');
-  });
+    show('error', 'No he podido guardar en tu cuenta. Sigue guardado en este dispositivo y lo volveré a intentar.');
+  }
 }
 
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -161,14 +200,14 @@ const tools = {
     if (!fact) return 'Nada que guardar.';
     if (memory.length >= 50) return 'Memoria llena: hay que borrar algún recuerdo antes.';
     memory.push(String(fact).slice(0, 300));
-    persist();
+    persist(MEMORY);
     return 'Guardado.';
   },
   forget({ text }) {
     if (!text) return 'Falta el texto.';
     const before = memory.length;
     memory = memory.filter((m) => !m.toLowerCase().includes(String(text).toLowerCase()));
-    persist();
+    persist(MEMORY);
     return `Recuerdos borrados: ${before - memory.length}.`;
   },
 };
@@ -198,6 +237,20 @@ function trim(list, max = 30, chars = 45000) {
   return list.slice(start);
 }
 
+// Para guardar: quita lo que solo hacía falta mientras se respondía.
+function compact(list) {
+  return list.map((m) => {
+    if (m.role === 'tool') return { ...m, content: m.content.slice(0, 1500) };
+    if (!m.tool_calls) return m;
+    return { ...m, tool_calls: m.tool_calls.map(({ extra_content, ...c }) => c) };
+  });
+}
+
+function setBusy(value) {
+  busy = value;
+  for (const id of ['send', 'reset', 'chats']) $(id).disabled = value;
+}
+
 async function callAI(list, retry = true) {
   const access = cloud
     ? { authorization: `Bearer ${await cloud.token()}` }
@@ -218,17 +271,16 @@ async function callAI(list, retry = true) {
 
 async function ask(text) {
   if (busy) return;
-  busy = true;
+  setBusy(true);
   const mine = session;
-  $('send').disabled = true;
   show('user', text);
   setState('thinking', 'Pensando…');
   // Se trabaja en una copia: si algo falla, el historial no queda a medias.
-  const draft = trim([...messages, { role: 'user', content: text }]);
+  const draft = [...messages, { role: 'user', content: text }];
   let answer = '';
   try {
     for (let step = 0; step < 6; step++) {
-      const reply = await callAI(draft);
+      const reply = await callAI(trim(draft));
       if (mine !== session) return;
       draft.push(reply);
       if (!reply.tool_calls?.length) { answer = reply.content; break; }
@@ -238,15 +290,17 @@ async function ask(text) {
       draft.push(...results);
     }
     if (!answer) throw new Error('Me he liado con esa petición. Prueba a decirla de otra forma.');
-    messages = draft;
-    persist();
+    messages = compact(draft);
+    currentId ??= newId();
+    chats[currentId] = { title: chats[currentId]?.title ?? titleOf(messages), updated: Date.now(), messages };
+    persist(currentId);
     show('bot', answer);
   } catch (e) {
     if (mine !== session) return;
     handsFree = false;
     show('error', e instanceof TypeError ? 'Sin conexión. Revisa tu internet.' : e.message);
   } finally {
-    if (mine === session) { busy = false; $('send').disabled = false; }
+    if (mine === session) setBusy(false);
   }
   await speak(answer);
   if (mine !== session || busy || rec) return;
@@ -284,7 +338,7 @@ function paintMemory() {
     const li = document.createElement('li');
     const b = document.createElement('button');
     b.textContent = 'Borrar';
-    b.onclick = () => { memory.splice(i, 1); persist(); paintMemory(); };
+    b.onclick = () => { memory.splice(i, 1); persist(MEMORY); paintMemory(); };
     li.append(fact, b);
     return li;
   }));
@@ -294,20 +348,49 @@ $('memory').onclick = () => { paintMemory(); $('memoryBox').showModal(); };
 
 function stopAll() {
   session++;
-  busy = false;
+  setBusy(false);
   handsFree = false;
   rec?.abort();
   window.speechSynthesis?.cancel();
-  $('send').disabled = false;
   setState('idle', IDLE);
 }
 
-$('reset').onclick = () => {
+function openChat(id) {
   stopAll();
-  messages = [];
-  persist();
+  currentId = id;
+  messages = chats[id]?.messages ?? [];
+  saveLocal();
   paintChat();
-};
+}
+$('reset').onclick = () => openChat(null);
+
+function paintChats() {
+  const list = Object.entries(chats).sort(([, a], [, b]) => b.updated - a.updated);
+  $('chatList').replaceChildren(...list.map(([id, c]) => {
+    const li = document.createElement('li');
+    const open = document.createElement('button');
+    open.className = 'open';
+    if (id === currentId) open.setAttribute('aria-current', 'true');
+    const date = document.createElement('small');
+    date.textContent = new Date(c.updated).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    open.append(c.title, date);
+    open.onclick = () => { $('chatsBox').close(); openChat(id); };
+    const del = document.createElement('button');
+    del.textContent = 'Borrar';
+    del.setAttribute('aria-label', `Borrar ${c.title}`);
+    del.onclick = () => {
+      if (!confirm(`¿Borrar «${c.title}»? No se puede recuperar.`)) return;
+      delete chats[id];
+      persist(id);
+      if (id === currentId) openChat(null);
+      paintChats();
+    };
+    li.append(open, del);
+    return li;
+  }));
+  if (!list.length) $('chatList').textContent = 'Todavía no hay chats guardados.';
+}
+$('chats').onclick = () => { paintChats(); $('chatsBox').showModal(); };
 
 function paintChat() {
   $('log').replaceChildren();
@@ -317,16 +400,36 @@ function paintChat() {
 
 /* ---------- Cuenta de Google ---------- */
 async function loadCloud() {
+  await saving;
   const mine = session;
   const data = await cloud.load();
   if (mine !== session || busy) return;
-  if (!data) return persist(); // primera vez: sube lo que hubiera en el dispositivo
-  if (data.chat === JSON.stringify(messages) && JSON.stringify(data.memory) === JSON.stringify(memory)) return;
-  messages = JSON.parse(data.chat);
-  memory = data.memory;
-  store.set('kairoai.chat', messages);
-  store.set('kairoai.memory', memory);
-  paintChat();
+  const before = JSON.stringify(messages);
+  if (data) {
+    // Manda lo que hay en la cuenta, salvo lo que aquí esté pendiente de subir.
+    const merged = {};
+    for (const [id, c] of Object.entries(data.chats ?? {})) {
+      if (!(id in dirty)) merged[id] = { ...c, messages: JSON.parse(c.messages) };
+    }
+    for (const id of Object.keys(dirty)) if (chats[id]) merged[id] = chats[id];
+    if (data.chat) { // formato antiguo: un solo chat
+      const old = JSON.parse(data.chat);
+      const same = Object.values(merged).some((c) => titleOf(c.messages) === titleOf(old) && c.messages.length >= old.length);
+      if (old.length && !same) {
+        const id = newId();
+        merged[id] = { title: titleOf(old), updated: data.updated ?? Date.now(), messages: compact(old) };
+        dirty[id] = 1;
+      }
+    }
+    chats = merged;
+    if (!(MEMORY in dirty)) memory = data.memory ?? [];
+  } else { // primera vez: sube lo que hubiera en el dispositivo
+    for (const key of [...Object.keys(chats), MEMORY]) dirty[key] ??= 1;
+  }
+  if (currentId && !chats[currentId]) currentId = null;
+  messages = chats[currentId]?.messages ?? [];
+  persist();
+  if (JSON.stringify(messages) !== before) paintChat();
 }
 
 async function onUser(user) {
@@ -337,7 +440,10 @@ async function onUser(user) {
       stopAll();
       messages = [];
       memory = [];
-      persist();
+      chats = {};
+      dirty = {};
+      currentId = null;
+      saveLocal();
       paintChat();
     }
     document.body.dataset.login = 'out';
@@ -384,15 +490,19 @@ $('login').onclick = async () => {
 };
 $('logout').onclick = async () => {
   await saving;
-  if (unsaved && !confirm('Hay cambios sin guardar en tu cuenta y se perderán. ¿Salir igualmente?')) return;
+  if (pending() && !confirm('Hay cambios sin guardar en tu cuenta y se perderán. ¿Salir igualmente?')) return;
   $('memoryBox').close();
   await cloud.logout();
 };
 // Al volver a la app, trae lo que se haya hablado en otro dispositivo.
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && signedIn && !busy && !unsaved) loadCloud().catch(console.error);
+  if (!document.hidden && signedIn && !busy) loadCloud().catch(console.error);
 });
 
+if (legacy.length) {
+  saveLocal();
+  localStorage.removeItem('kairoai.chat');
+}
 paintVoice();
 setState('idle', IDLE);
 paintChat();

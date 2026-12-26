@@ -41,11 +41,15 @@ a.msg { align-self:flex-start; color:var(--glow); border:1px solid var(--glow); 
 #loginBox h2 { margin:0; font-size:30px; letter-spacing:.12em } #loginBox p { max-width:32ch; color:var(--dim) }
 #login { border:0; border-radius:10px; padding:13px 22px; background:#fff; color:#17202a; font-weight:600 }
 #loginBox #loginError { color:#ffb3a7; min-height:3em }
+nav button:disabled { opacity:.45; cursor:default }
+dialog .open { flex:1; min-width:0; border:0; padding:4px 0; text-align:left; font-size:16px; white-space:normal }
+dialog .open small { display:block; color:var(--dim); font-size:13px }
+dialog .open[aria-current] { color:var(--glow) }
 #logout { margin-top:8px }
 dialog { background:var(--panel); color:inherit; border:1px solid var(--line); border-radius:14px; padding:22px; width:min(480px,92vw) }
 dialog::backdrop { background:#000a }
 dialog h2 { margin:0; font-size:20px } dialog p { color:var(--dim); font-size:14px }
 dialog ul { list-style:none; padding:0; max-height:45vh; overflow:auto }
 dialog li { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:8px 0; border-top:1px solid var(--line); overflow-wrap:anywhere }
-@media (max-width:480px) { header { padding:12px; gap:8px } nav { gap:4px } h1 { font-size:14px; letter-spacing:.1em } nav button { padding:7px 8px; font-size:13px } #log,#form { padding-inline:14px } }
+@media (max-width:480px) { header { padding:12px; gap:8px } nav { gap:4px } h1 { font-size:14px; letter-spacing:.04em } nav button { padding:7px 8px; font-size:13px } #log,#form { padding-inline:14px } }
 @media (prefers-reduced-motion:reduce) { #orb i,#orb b { animation:none!important } }

@@ -18,9 +18,10 @@
 <header>
   <h1>KairoAI</h1>
   <nav>
-    <button id="voice" type="button" aria-pressed="true">Voz</button>
+    <button id="reset" type="button" aria-label="Nuevo chat">Nuevo</button>
+    <button id="chats" type="button">Chats</button>
     <button id="memory" type="button">Memoria</button>
-    <button id="reset" type="button">Nuevo chat</button>
+    <button id="voice" type="button" aria-pressed="true">Voz</button>
   </nav>
 </header>
 <main>
@@ -34,6 +35,11 @@
   <textarea id="input" rows="1" maxlength="6000" placeholder="Escribe a KairoAI…" aria-label="Mensaje"></textarea>
   <button id="send">Enviar</button>
 </form>
+<dialog id="chatsBox">
+  <h2>Tus chats</h2>
+  <ul id="chatList"></ul>
+  <form method="dialog"><button>Cerrar</button></form>
+</dialog>
 <dialog id="memoryBox">
   <h2>Lo que recuerdo de ti</h2>
   <p>Se envía a la IA con cada mensaje.</p>
