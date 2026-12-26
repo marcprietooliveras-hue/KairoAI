@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { POST } from '../api/chat.js';
 
 const port = process.env.PORT || 3000;
-const types = { html: 'text/html', js: 'text/javascript', css: 'text/css' };
+const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', png: 'image/png', json: 'application/json' };
 createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
   if (path === '/api/chat' && req.method === 'POST') {
@@ -20,7 +20,7 @@ createServer(async (req, res) => {
     return;
   }
   const file = path === '/' ? 'index.html' : path.slice(1);
-  if (!/^[\w-]+\.(html|js|css)$/.test(file)) return res.writeHead(404).end();
+  if (!/^[\w-]+\.(html|js|css|png|json)$/.test(file)) return res.writeHead(404).end();
   try {
     const data = await readFile(new URL(`../public/${file}`, import.meta.url));
     res.writeHead(200, { 'content-type': `${types[file.split('.').pop()]}; charset=utf-8` }).end(data);
