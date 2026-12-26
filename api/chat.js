@@ -57,10 +57,12 @@ const env = (name) => (process.env[name] ?? '').trim();
 function attempts(owner) {
   const gemini = owner && env('GEMINI_API_KEY');
   const groq = env('GROQ_API_KEY');
+  const groqModels = [...new Set([env('GROQ_MODEL'), 'openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'])];
   const models = [...new Set([env('GEMINI_MODEL'), 'gemini-flash-latest', 'gemini-3.8-flash', 'gemini-flash-lite-latest'])];
   return [
     ...(gemini ? models.filter(Boolean).map((model) => ({ name: 'gemini', key: gemini, model, call: callGemini })) : []),
-    ...(groq ? [{ name: 'groq', key: groq, model: env('GROQ_MODEL') || 'openai/gpt-oss-120b', call: callGroq }] : []),
+    // Cada modelo de Groq tiene su propio cupo: al agotarse uno se pasa al siguiente.
+    ...(groq ? groqModels.filter(Boolean).map((model) => ({ name: 'groq', key: groq, model, call: callGroq })) : []),
   ];
 }
 
@@ -212,6 +214,8 @@ async function callGroq({ key, model }, system, messages, onText, signal) {
     { model, messages: [{ role: 'system', content: system }, ...clean], tools: TOOLS, max_completion_tokens: 2000,
       ...(model.includes('gpt-oss') ? { reasoning_effort: 'low' } : {}) }, signal);
   const message = (await res.json()).choices?.[0]?.message ?? {};
+  // Algunos modelos incluyen su razonamiento en el texto.
+  if (message.content) message.content = message.content.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
   if (message.content) onText(message.content);
   return message;
 }
