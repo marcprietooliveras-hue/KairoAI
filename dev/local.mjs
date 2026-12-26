@@ -1,7 +1,7 @@
 // Servidor para probar en tu PC: npm run local
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { POST } from '../api/chat.js';
+import { GET, POST } from '../api/chat.js';
 
 const port = process.env.PORT || 3000;
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', png: 'image/png', json: 'application/json' };
@@ -19,7 +19,11 @@ createServer(async (req, res) => {
     res.end();
     return;
   }
-  const file = path === '/' ? 'index.html' : path.slice(1);
+  if (path === '/api/chat') {
+    const r = await GET(new Request('http://x/api/chat', { headers: req.headers }));
+    return res.writeHead(r.status, { 'content-type': 'application/json' }).end(await r.text());
+  }
+  const file = path === '/' ? 'index.html' : path === '/privacidad' ? 'privacidad.html' : path.slice(1);
   if (!/^[\w-]+\.(html|js|css|png|json)$/.test(file)) return res.writeHead(404).end();
   try {
     const data = await readFile(new URL(`../public/${file}`, import.meta.url));

@@ -35,6 +35,7 @@ let voiceOn = store.get('kairoai.voice', true);
 let handsFree = false; // tras hablar por el micro, vuelve a escuchar al responder
 let cloud = null;      // conexión con la cuenta de Google, si está activada
 let signedIn = false;
+let accepted = false;  // ha aceptado las condiciones
 
 function saveLocal() {
   store.set('kairoai.chats', chats);
@@ -372,7 +373,7 @@ async function stream(id, job, req, retry = true) {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...access },
       body: JSON.stringify({
-        chatId: id, req, memory, messages,
+        chatId: id, req, memory, messages, accepted,
         now: new Date().toLocaleString('es-ES', { dateStyle: 'full', timeStyle: 'short' }),
       }),
       signal: job.abort.signal,
@@ -810,10 +811,27 @@ async function onUser(user) {
     document.body.dataset.login = 'out';
     return;
   }
+  document.body.dataset.login = 'loading';
   $('loginError').textContent = '';
   $('accountEmail').textContent = user.email;
   $('account').hidden = false;
   try {
+    const access = await myAccess();
+    if (access.error) {
+      await cloud.logout();
+      $('loginError').textContent = access.error;
+      return;
+    }
+    document.body.dataset.role = access.owner ? 'owner' : 'guest';
+    $('limits').textContent = access.limits
+      ? `Cada día tienes ${access.limits.chat} mensajes, ${access.limits.search} búsquedas y ${access.limits.image} imágenes.` : '';
+    accepted = Boolean((await cloud.load())?.accepted);
+    if (!accepted) {
+      document.body.dataset.login = 'terms';
+      if (!await askTerms()) return;
+      await cloud.save({ chats: {}, accepted: new Date().toISOString() });
+      accepted = true;
+    }
     signedIn = true;
     await loadCloud();
   } catch (e) {
@@ -822,6 +840,25 @@ async function onUser(user) {
     show('error', 'No he podido leer tus chats guardados. Recarga la página para intentarlo otra vez.');
   }
   document.body.dataset.login = 'in';
+}
+
+async function myAccess() {
+  const r = await fetch('/api/chat', { headers: { authorization: `Bearer ${await cloud.token()}` } });
+  const data = await r.json().catch(() => ({}));
+  if (r.ok) return data;
+  if (r.status === 403) return { error: data.error };
+  throw new Error(data.error || `error ${r.status}`);
+}
+
+// Espera a que acepte las condiciones o cancele.
+function askTerms() {
+  $('adult').checked = false;
+  $('accept').disabled = true;
+  $('adult').onchange = () => { $('accept').disabled = !$('adult').checked; };
+  return new Promise((done) => {
+    $('accept').onclick = () => done(true);
+    $('decline').onclick = async () => { done(false); await cloud.logout(); };
+  });
 }
 
 async function startAccount() {
@@ -854,6 +891,19 @@ $('logout').onclick = async () => {
   if ((pending() || unsynced.length) && !confirm('Hay cambios sin guardar en tu cuenta y se perderán. ¿Salir igualmente?')) return;
   $('memoryBox').close();
   await cloud.logout();
+};
+$('removeAccount').onclick = async () => {
+  if (!confirm('Se borrarán para siempre tu cuenta, tus chats, la memoria y las imágenes. Tendrás que confirmar con Google. ¿Seguir?')) return;
+  const wasIn = signedIn;
+  signedIn = false; // que nada se vuelva a guardar mientras se borra
+  try {
+    await cloud.removeAccount();
+    $('memoryBox').close();
+  } catch (e) {
+    console.error(e);
+    signedIn = wasIn;
+    alert('No se ha podido borrar la cuenta. Inténtalo otra vez.');
+  }
 };
 // Al volver a la app: el iPhone corta las conexiones en segundo plano, así que
 // se dejan de esperar y se recoge la respuesta de la cuenta.

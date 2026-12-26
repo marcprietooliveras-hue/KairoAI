@@ -2,9 +2,9 @@
 import { initializeApp } from 'firebase/app';
 import {
   initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserPopupRedirectResolver,
-  GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut,
+  GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut, reauthenticateWithPopup, deleteUser,
 } from 'firebase/auth';
-import { getFirestore, doc, getDoc, setDoc, deleteDoc, deleteField } from 'firebase/firestore/lite';
+import { getFirestore, collection, getDocs, doc, getDoc, setDoc, deleteDoc, deleteField } from 'firebase/firestore/lite';
 
 export function connect(config, onUser) {
   const app = initializeApp(config);
@@ -24,6 +24,15 @@ export function connect(config, onUser) {
     },
     logout: () => signOut(auth),
     token: () => auth.currentUser.getIdToken(),
+    // Borra todo lo del usuario. Pide entrar otra vez para confirmar que es él.
+    async removeAccount() {
+      const user = auth.currentUser;
+      await reauthenticateWithPopup(user, new GoogleAuthProvider());
+      const images = await getDocs(collection(getFirestore(app), 'users', user.uid, 'images'));
+      await Promise.all(images.docs.map((d) => deleteDoc(d.ref)));
+      await deleteDoc(ref());
+      await deleteUser(user);
+    },
     async load() { return (await getDoc(ref())).data(); },
     async loadImage(id) { return (await getDoc(image(id))).data(); },
     saveImage: (id, data) => setDoc(image(id), data),

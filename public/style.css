@@ -34,10 +34,11 @@ a.msg { align-self:flex-start; color:var(--glow); border:1px solid var(--glow); 
 #input::placeholder { color:var(--dim) }
 #send { border:0; border-radius:10px; padding:0 20px; background:#59d6ff; color:#04202c; font-weight:600 }
 #send:disabled { opacity:.45; cursor:default }
-#loginBox { display:none; position:fixed; inset:0; z-index:5; padding:24px; background:var(--bg); flex-direction:column; align-items:center; justify-content:center; text-align:center }
+#loginBox, #termsBox { display:none; position:fixed; inset:0; z-index:5; padding:24px; background:var(--bg); flex-direction:column; align-items:center; justify-content:center; text-align:center }
 [data-login=out] #loginBox, [data-login=loading] #loginBox { display:flex }
+[data-login=terms] #termsBox { display:flex }
 [data-login=loading] #login { visibility:hidden }
-[data-login=out] > :not(#loginBox), [data-login=loading] > :not(#loginBox) { visibility:hidden }
+[data-login=out] > :not(#loginBox), [data-login=terms] > :not(#termsBox), [data-login=loading] > :not(#loginBox) { visibility:hidden }
 #loginBox h2 { margin:0; font-size:30px; letter-spacing:.12em } #loginBox p { max-width:32ch; color:var(--dim) }
 #login { border:0; border-radius:10px; padding:13px 22px; background:#fff; color:#17202a; font-weight:600 }
 #loginBox #loginError { color:#ffb3a7; min-height:3em }
@@ -63,3 +64,10 @@ dialog li { display:flex; justify-content:space-between; align-items:center; gap
 .picture img { display:block; max-width:min(320px,70vw); max-height:320px; border-radius:12px }
 #imageBox { width:auto; max-width:96vw; padding:12px } #imageBox img { display:block; max-width:100%; max-height:75dvh; margin-bottom:12px; border-radius:8px }
 .sources { white-space:normal } .sources a { display:inline-block; margin:2px 6px 2px 0; color:var(--glow) }
+#termsBox { overflow:auto; gap:4px } #termsBox h2 { margin:0; font-size:26px } #termsBox p { max-width:42ch }
+#termsBox label { display:flex; gap:12px; align-items:flex-start; max-width:42ch; margin:8px 0 18px; text-align:left }
+#termsBox input { flex:none; width:22px; height:22px; accent-color:#59d6ff }
+#loginBox a, #termsBox a, #account a { color:#59d6ff }
+#accept { border:0; border-radius:10px; padding:13px 30px; background:#59d6ff; color:#04202c; font-weight:600 } #accept:disabled { opacity:.4; cursor:default }
+#decline { margin-top:6px; border:0; padding:10px; background:none; color:var(--dim) }
+[data-role=guest] #photo { display:none }

@@ -5,6 +5,7 @@ import { verifyToken } from '../lib/auth.js';
 import { saveReply, saveImage } from '../lib/replies.js';
 import { createImage } from '../lib/images.js';
 import { searchWeb } from '../lib/search.js';
+import { spend, limitOf } from '../lib/usage.js';
 
 const PERSONALITY = `Eres KairoAI, el asistente personal del usuario.
 Personalidad: educado, eficiente, leal, con humor seco y elegante. Nunca pesado.
@@ -52,8 +53,9 @@ const TOOLS = [
 const env = (name) => (process.env[name] ?? '').trim();
 
 // Cada intento es un modelo; si uno falla se prueba el siguiente.
-function attempts() {
-  const gemini = env('GEMINI_API_KEY');
+// Los invitados nunca usan Gemini: su plan gratuito no permite ofrecerlo a otros en la UE.
+function attempts(owner) {
+  const gemini = owner && env('GEMINI_API_KEY');
   const groq = env('GROQ_API_KEY');
   const models = [...new Set([env('GEMINI_MODEL'), 'gemini-flash-latest', 'gemini-3.8-flash', 'gemini-flash-lite-latest'])];
   return [
@@ -181,8 +183,20 @@ async function callGemini({ key, model }, system, messages, onText, signal) {
   return { content, tool_calls };
 }
 
+// El plan gratuito de Groq admite pocos tokens por minuto: solo lo más reciente.
+function recent(messages, chars = 14_000) {
+  const size = (list) => list.reduce((n, m) => n + (m.content?.length ?? 0) + (m.tool_calls ? 200 : 0), 0);
+  let list = messages;
+  while (size(list) > chars) {
+    const next = list.findIndex((m, i) => i > 0 && m.role === 'user');
+    if (next < 0) break;
+    list = list.slice(next);
+  }
+  return list;
+}
+
 async function callGroq({ key, model }, system, messages, onText, signal) {
-  const clean = messages.map((m) => {
+  const clean = recent(messages).map((m) => {
     if (m.role === 'tool') return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content };
     // Este modelo no ve fotos: que lo sepa y no se las invente.
     const out = { role: m.role, content: (m.content ?? '') + (m.images?.length ? '\n[Ha adjuntado una foto que ahora mismo no puedes ver. Díselo.]' : '') };
@@ -195,7 +209,8 @@ async function callGroq({ key, model }, system, messages, onText, signal) {
   });
   const res = await post('https://api.groq.com/openai/v1/chat/completions',
     { authorization: `Bearer ${key}` },
-    { model, messages: [{ role: 'system', content: system }, ...clean], tools: TOOLS }, signal);
+    { model, messages: [{ role: 'system', content: system }, ...clean], tools: TOOLS, max_completion_tokens: 2000,
+      ...(model.includes('gpt-oss') ? { reasoning_effort: 'low' } : {}) }, signal);
   const message = (await res.json()).choices?.[0]?.message ?? {};
   if (message.content) onText(message.content);
   return message;
@@ -252,7 +267,9 @@ async function askModel(available, system, messages, emit, deadline) {
 
 // Responde usando aquí las herramientas de consulta. Las que necesitan el
 // dispositivo (temporizador, memoria...) quedan pendientes para la app.
-async function answer(available, system, history, emit, account) {
+async function answer(available, system, history, emit, account, owner) {
+  // Los invitados gastan de su cupo diario; el dueño no tiene tope propio.
+  const allowed = (kind) => owner || spend(account, kind);
   const added = [];
   const deadline = Date.now() + 45_000;
   let searches = 0;
@@ -262,6 +279,7 @@ async function answer(available, system, history, emit, account) {
     if (++searches > 3) return reply('Máximo 3 búsquedas por mensaje. Responde con lo que tienes.');
     emit({ t: 'status', d: 'Buscando en internet…' });
     try {
+      if (!await allowed('search')) return reply('El usuario ya ha gastado sus búsquedas de hoy.');
       const found = await searchWeb(parse(c.function.arguments), env('TAVILY_API_KEY'));
       if (found.error) return reply(found.error);
       for (const r of found.results) sources.set(r.url, r.titulo);
@@ -277,6 +295,7 @@ async function answer(available, system, history, emit, account) {
     emit({ t: 'status', d: 'Creando la imagen…' });
     let image;
     try {
+      if (!await allowed('image')) return { role: 'tool', tool_call_id: c.id, content: 'El usuario ya ha gastado sus imágenes de hoy.' };
       image = await createImage(parse(c.function.arguments).prompt ?? '', env('CLOUDFLARE_ACCOUNT_ID'), env('CLOUDFLARE_API_TOKEN'));
     } catch (e) {
       console.error('imagen', e.message);
@@ -293,7 +312,7 @@ async function answer(available, system, history, emit, account) {
     }
     return { role: 'tool', tool_call_id: c.id, content: 'Imagen creada y mostrada.', images: [id] };
   };
-  for (let step = 0; step < 5; step++) {
+  for (let step = 0; step < (owner ? 5 : 3); step++) {
     const message = await askModel(available, system, [...history, ...added], emit, deadline);
     added.push(message);
     if (!message.tool_calls) break;
@@ -319,12 +338,13 @@ async function answer(available, system, history, emit, account) {
   return added;
 }
 
-// Con Firebase configurado solo entran los correos de ALLOWED_EMAILS.
+// Con Firebase, los correos de ALLOWED_EMAILS son dueños. El resto entra como
+// invitado, y solo si PUBLIC_ACCESS está activado.
 async function checkAccess(request) {
   if (!firebaseConfig) {
     const code = env('ACCESS_CODE');
     return code && request.headers.get('x-access-code') !== encodeURIComponent(code)
-      ? { error: fail(401, 'Código de acceso incorrecto.') } : {};
+      ? { error: fail(401, 'Código de acceso incorrecto.') } : { owner: true };
   }
   const allowed = env('ALLOWED_EMAILS').toLowerCase().split(/[\s,;]+/).filter(Boolean);
   if (!allowed.length) return { error: fail(500, 'Falta ALLOWED_EMAILS en Vercel. Añádela y haz Redeploy.') };
@@ -337,8 +357,20 @@ async function checkAccess(request) {
     return { error: fail(503, 'No he podido comprobar tu sesión. Inténtalo otra vez.') };
   }
   if (!user) return { error: fail(401, 'Tu sesión ha caducado. Cierra sesión y vuelve a entrar.') };
-  if (!allowed.includes(user.email.toLowerCase())) return { error: fail(403, 'Esta cuenta de Google no tiene acceso a KairoAI.') };
-  return { name: user.name, uid: user.sub, token };
+  const owner = allowed.includes(user.email.toLowerCase());
+  if (!owner && !/^(si|sí|yes|true|1)$/i.test(env('PUBLIC_ACCESS'))) {
+    return { error: fail(403, 'KairoAI todavía no está abierto al público.') };
+  }
+  return { name: user.name, uid: user.sub, token, owner };
+}
+
+// La app pregunta aquí qué puede hacer esta cuenta.
+export async function GET(request) {
+  const access = await checkAccess(request);
+  return access.error ?? Response.json({
+    owner: access.owner,
+    limits: access.owner ? null : { chat: limitOf('chat'), image: limitOf('image'), search: limitOf('search') },
+  });
 }
 
 export async function POST(request) {
@@ -366,8 +398,20 @@ export async function POST(request) {
     return fail(413, 'La conversación es demasiado larga. Empieza una nueva.');
   }
 
-  const available = attempts();
-  if (!available.length) return fail(500, 'Falta configurar GEMINI_API_KEY o GROQ_API_KEY en el servidor.');
+  const available = attempts(access.owner);
+  if (!available.length) return fail(500, 'Falta configurar la clave de la IA en el servidor.');
+
+  const account = access.uid ? { projectId: firebaseConfig.projectId, uid: access.uid, token: access.token } : null;
+  if (!access.owner) {
+    if (body.accepted !== true) return fail(403, 'Tienes que aceptar las condiciones. Recarga la página.');
+    if (messages.some((m) => m.role === 'user' && m.images?.length)) return fail(403, 'Las fotos no están disponibles para invitados.');
+    try {
+      if (!await spend(account, 'chat')) return fail(429, 'Has gastado tus mensajes de hoy. Vuelve mañana.');
+    } catch (e) {
+      console.error('uso', e.message);
+      return fail(503, 'No he podido comprobar tu cupo diario. Inténtalo otra vez.');
+    }
+  }
 
   const memory = Array.isArray(body.memory) ? body.memory.slice(0, 50).map((x) => String(x).slice(0, 300)) : [];
   const system = `${PERSONALITY}\n\nFecha y hora del usuario: ${String(body.now ?? '').slice(0, 100)}` +
@@ -388,13 +432,14 @@ export async function POST(request) {
     try { controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`)); } catch { open = false; }
   };
 
-  const account = access.uid ? { projectId: firebaseConfig.projectId, uid: access.uid, token: access.token } : null;
   const work = (async () => {
     let result;
     try {
-      result = { messages: await answer(available, system, messages, emit, account) };
+      result = { messages: await answer(available, system, messages, emit, account, access.owner) };
     } catch (e) {
-      result = { error: e.message };
+      const busy = /límite gratuito/.test(e.message);
+      result = { error: access.owner ? e.message
+        : busy ? 'Se ha acabado el cupo gratis que compartimos todos. Prueba en un minuto o vuelve mañana.' : 'La IA no responde ahora mismo. Inténtalo otra vez.' };
     }
     if (account && chatId && req) {
       try {

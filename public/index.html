@@ -17,6 +17,15 @@
   <p>Entra con tu cuenta para guardar tus chats y tu memoria.</p>
   <button id="login" type="button">Continuar con Google</button>
   <p id="loginError" role="alert"></p>
+  <p><a href="/privacidad">Privacidad y condiciones</a></p>
+</section>
+<section id="termsBox">
+  <h2>Antes de empezar</h2>
+  <p>Vas a hablar con una inteligencia artificial, que puede equivocarse. Tus mensajes se envían a los proveedores que la hacen funcionar, así que no escribas datos delicados.</p>
+  <p id="limits"></p>
+  <label><input id="adult" type="checkbox"> <span>Tengo 18 años o más y acepto la <a href="/privacidad" target="_blank">privacidad y las condiciones</a>.</span></label>
+  <button id="accept" type="button" disabled>Empezar</button>
+  <button id="decline" type="button">Cancelar</button>
 </section>
 <header>
   <h1>KairoAI</h1>
@@ -54,7 +63,7 @@
   <h2>Lo que recuerdo de ti</h2>
   <p>Se envía a la IA con cada mensaje.</p>
   <ul id="memoryList"></ul>
-  <p id="account" hidden>Sesión: <span id="accountEmail"></span><br><button id="logout" type="button">Cerrar sesión</button></p>
+  <p id="account" hidden>Sesión: <span id="accountEmail"></span><br><button id="logout" type="button">Cerrar sesión</button> <button id="removeAccount" type="button">Borrar mi cuenta</button><br><a href="/privacidad" target="_blank">Privacidad y condiciones</a></p>
   <form method="dialog"><button>Cerrar</button></form>
 </dialog>
 <script type="module" src="app.js"></script>

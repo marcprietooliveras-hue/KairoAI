@@ -1,8 +1,24 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function isMe(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+    // Chats, memoria e imágenes: solo su dueño.
     match /users/{uid}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
+      allow read, write: if isMe(uid);
+    }
+    // Uso diario: solo puede subir de uno en uno. Nadie puede bajarlo ni borrarlo.
+    match /usage/{uid}/days/{day} {
+      function step(field) {
+        let old = resource == null ? 0 : resource.data[field];
+        let now = request.resource.data[field];
+        return now is int && now >= old && now <= old + 1;
+      }
+      allow get: if isMe(uid);
+      allow create, update: if isMe(uid)
+        && request.resource.data.keys().hasOnly(['chat', 'image', 'search'])
+        && step('chat') && step('image') && step('search');
     }
   }
 }
